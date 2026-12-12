@@ -2236,14 +2236,97 @@
     let ratingVsSentimentChartInstance = null;
     let recencyChartInstance = null;
 
-    const pageMode = "{{ page_mode or '' }}";
+    const pageMode = {{ (page_mode or '') | tojson }};
     let progressInterval = null;
+    let isRequestInFlight = false;
+
+    function setControlsBusy(busy) {
+      const submitBtn = document.getElementById("submitBtn");
+      const loadSampleBtn = document.getElementById("loadSampleBtn");
+      if (submitBtn) submitBtn.disabled = busy;
+      if (loadSampleBtn) loadSampleBtn.disabled = busy;
+    }
+
+    function setExportButtonsEnabled(enabled) {
+      const exportCsv = document.getElementById("exportCsvBtn");
+      const exportJson = document.getElementById("exportJsonBtn");
+      if (exportCsv) exportCsv.disabled = !enabled;
+      if (exportJson) exportJson.disabled = !enabled;
+    }
+
+    function parseReviewStar(rawScore) {
+      if (rawScore === null || rawScore === undefined || typeof rawScore === "boolean") return null;
+      const cleaned = String(rawScore).replace(/,/g, "").trim();
+      if (!cleaned) return null;
+      const num = Number(cleaned);
+      if (!Number.isFinite(num)) return null;
+      const rounded = Math.round(num);
+      return (rounded >= 1 && rounded <= 5) ? rounded : null;
+    }
+
+    function isCertifiedBuyer(value) {
+      if (typeof value === "boolean") return value;
+      if (typeof value === "string") {
+        return ["true", "1", "yes", "certified", "certified buyer"].includes(value.trim().toLowerCase());
+      }
+      return false;
+    }
+
+    function parseReviewDateMs(dateStr) {
+      if (!dateStr || typeof dateStr !== "string") return null;
+      const s = dateStr.trim();
+      if (!s) return null;
+      const now = Date.now();
+      const dayMs = 86400000;
+      const lower = s.toLowerCase();
+
+      if (lower === "recent" || lower === "today" || lower === "just now") return now;
+      if (lower === "yesterday") return now - dayMs;
+
+      const relMatch = lower.match(/^(\d+|a|an)\s+(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?\s+ago$/);
+      if (relMatch) {
+        const amt = (relMatch[1] === "a" || relMatch[1] === "an") ? 1 : parseInt(relMatch[1], 10);
+        const u = relMatch[2];
+        if (u.startsWith("sec")) return now - amt * 1000;
+        if (u.startsWith("min")) return now - amt * 60000;
+        if (u.startsWith("hour") || u === "hr") return now - amt * 3600000;
+        if (u === "day") return now - amt * dayMs;
+        if (u.startsWith("week") || u === "wk") return now - amt * 7 * dayMs;
+        if (u.startsWith("month") || u === "mo") return now - amt * 30 * dayMs;
+        if (u.startsWith("year") || u === "yr") return now - amt * 365 * dayMs;
+      }
+
+      const months = {
+        jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+        apr: 3, april: 3, may: 4, jun: 5, june: 5,
+        jul: 6, july: 6, aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+        oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+      };
+
+      const dmyMatch = lower.match(/^(\d{1,2})\s+([a-z]+)[,\s]+(\d{4})$/);
+      if (dmyMatch && months[dmyMatch[2]] !== undefined) {
+        return Date.UTC(parseInt(dmyMatch[3], 10), months[dmyMatch[2]], parseInt(dmyMatch[1], 10));
+      }
+
+      const myMatch = lower.match(/^([a-z]+)[,\s]+(\d{4})$/);
+      if (myMatch && months[myMatch[1]] !== undefined) {
+        return Date.UTC(parseInt(myMatch[2], 10), months[myMatch[1]], 1);
+      }
+
+      const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (isoMatch) {
+        return Date.UTC(parseInt(isoMatch[1], 10), parseInt(isoMatch[2], 10) - 1, parseInt(isoMatch[3], 10));
+      }
+
+      return null;
+    }
 
     function startProgressBar(targetPages) {
       const fill = document.getElementById("progressBarFill");
       const percentText = document.getElementById("progressBarPercent");
       const phaseText = document.getElementById("progressPhaseText");
       const statusText = document.getElementById("loadingStatusText");
+      if (!fill || !percentText || !phaseText || !statusText) return;
 
       let currentPercent = 5;
       fill.style.width = "5%";
@@ -2251,7 +2334,7 @@
       phaseText.textContent = "Connecting to Flipkart...";
       statusText.textContent = "Initializing headless headers & resolving hydration state...";
 
-      const totalTarget = targetPages === "all" ? 8 : Math.max(parseInt(targetPages) || 1, 1);
+      const totalTarget = targetPages === "all" ? 8 : Math.max(parseInt(targetPages, 10) || 1, 1);
       const estTimeSec = totalTarget * 2.2 + 2;
       const stepIntervalMs = 250;
       const totalSteps = (estTimeSec * 1000) / stepIntervalMs;
@@ -2278,47 +2361,62 @@
     }
 
     function completeProgressBar() {
-      if (progressInterval) clearInterval(progressInterval);
+      if (progressInterval) {
+        clearInterval(progressInterval);
+        progressInterval = null;
+      }
       const fill = document.getElementById("progressBarFill");
       const percentText = document.getElementById("progressBarPercent");
       const phaseText = document.getElementById("progressPhaseText");
-      fill.style.width = "100%";
-      percentText.textContent = "100%";
-      phaseText.textContent = "Analysis Complete!";
+      if (fill) fill.style.width = "100%";
+      if (percentText) percentText.textContent = "100%";
+      if (phaseText) phaseText.textContent = "Analysis Complete!";
     }
 
     async function handleScrape(event) {
       if (event) event.preventDefault();
+      if (isRequestInFlight) return;
 
-      const url = document.getElementById("urlInput").value.trim();
+      const urlInput = document.getElementById("urlInput");
+      const url = urlInput ? urlInput.value.trim() : "";
       if (!url) return;
 
-      const pages = document.getElementById("pagesSelect").value;
+      const pagesSelect = document.getElementById("pagesSelect");
+      const pages = pagesSelect ? pagesSelect.value : "all";
       const mode = pageMode || "report";
 
       const errorBox = document.getElementById("errorBox");
       const loadingState = document.getElementById("loadingState");
       const resultsDashboard = document.getElementById("resultsDashboard");
-      const submitBtn = document.getElementById("submitBtn");
 
-      errorBox.style.display = "none";
-      loadingState.style.display = "block";
-      resultsDashboard.style.display = "none";
-      submitBtn.disabled = true;
+      isRequestInFlight = true;
+      currentReviews = [];
+      currentReport = null;
+      setExportButtonsEnabled(false);
+      setControlsBusy(true);
+
+      if (errorBox) errorBox.style.display = "none";
+      if (loadingState) loadingState.style.display = "block";
+      if (resultsDashboard) resultsDashboard.style.display = "none";
 
       startProgressBar(pages);
 
       try {
         let endpoint = "";
-        let params = new URLSearchParams();
+        const params = new URLSearchParams();
         params.append("url", url);
         params.append("verified", "true");
 
         if (pages === "all") {
           params.append("page", "all");
           params.append("all_sorts", "true");
+        } else if (pages === "1") {
+          params.append("page", "1");
+          params.append("all_sorts", "false");
         } else {
+          params.append("page", "1");
           params.append("max_pages", pages);
+          params.append("all_sorts", "false");
         }
 
         if (mode === "report") {
@@ -2330,91 +2428,155 @@
         }
 
         const res = await fetch(endpoint);
-        const data = await res.json();
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_jsonErr) {
+          throw new Error(`Unexpected server response (HTTP ${res.status})`);
+        }
 
         if (!res.ok) {
-          throw new Error(data.message || data.details || data.error || "Scraping request failed");
+          throw new Error((data && (data.message || data.details || data.error)) || `Scraping request failed (HTTP ${res.status})`);
         }
 
         completeProgressBar();
-        setTimeout(() => {
-          renderResults(data, mode);
-          const exportCsv = document.getElementById("exportCsvBtn");
-          const exportJson = document.getElementById("exportJsonBtn");
-          if (exportCsv) exportCsv.disabled = false;
-          if (exportJson) exportJson.disabled = false;
-        }, 300);
+        await new Promise(resolve => setTimeout(resolve, 250));
+        renderResults(data, mode);
+        setExportButtonsEnabled(currentReviews.length > 0);
       } catch (err) {
-        if (progressInterval) clearInterval(progressInterval);
-        errorBox.textContent = "Error: " + err.message;
-        errorBox.style.display = "block";
+        if (progressInterval) {
+          clearInterval(progressInterval);
+          progressInterval = null;
+        }
+        if (errorBox) {
+          errorBox.textContent = "Error: " + (err && err.message ? err.message : String(err));
+          errorBox.style.display = "block";
+        }
       } finally {
-        setTimeout(() => {
-          loadingState.style.display = "none";
-          submitBtn.disabled = false;
-        }, 350);
+        if (progressInterval) {
+          clearInterval(progressInterval);
+          progressInterval = null;
+        }
+        if (loadingState) loadingState.style.display = "none";
+        setControlsBusy(false);
+        isRequestInFlight = false;
       }
     }
 
     async function loadSampleData() {
+      if (isRequestInFlight) return;
+
       const loadingState = document.getElementById("loadingState");
       const errorBox = document.getElementById("errorBox");
-      errorBox.style.display = "none";
-      loadingState.style.display = "block";
+      const resultsDashboard = document.getElementById("resultsDashboard");
+      const fill = document.getElementById("progressBarFill");
+      const percentText = document.getElementById("progressBarPercent");
+      const phaseText = document.getElementById("progressPhaseText");
+      const statusText = document.getElementById("loadingStatusText");
+
+      isRequestInFlight = true;
+      currentReviews = [];
+      currentReport = null;
+      setExportButtonsEnabled(false);
+      setControlsBusy(true);
+
+      if (progressInterval) {
+        clearInterval(progressInterval);
+        progressInterval = null;
+      }
+      if (fill) fill.style.width = "45%";
+      if (percentText) percentText.textContent = "45%";
+      if (phaseText) phaseText.textContent = "Loading Sample Dataset...";
+      if (statusText) statusText.textContent = "Running VADER sentiment, geographic parsing & topic extraction...";
+
+      if (errorBox) errorBox.style.display = "none";
+      if (resultsDashboard) resultsDashboard.style.display = "none";
+      if (loadingState) loadingState.style.display = "block";
 
       try {
         const res = await fetch("/sample-data");
-        const data = await res.json();
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_jsonErr) {
+          throw new Error(`Unexpected server response (HTTP ${res.status})`);
+        }
+
+        if (!res.ok) {
+          throw new Error((data && (data.message || data.error)) || `Sample data request failed (HTTP ${res.status})`);
+        }
+
+        completeProgressBar();
         renderResults(data, pageMode || "report");
-        const exportCsv = document.getElementById("exportCsvBtn");
-        const exportJson = document.getElementById("exportJsonBtn");
-        if (exportCsv) exportCsv.disabled = false;
-        if (exportJson) exportJson.disabled = false;
+        setExportButtonsEnabled(currentReviews.length > 0);
       } catch (err) {
-        errorBox.textContent = "Failed to load sample data: " + err.message;
-        errorBox.style.display = "block";
+        if (errorBox) {
+          errorBox.textContent = "Failed to load sample data: " + (err && err.message ? err.message : String(err));
+          errorBox.style.display = "block";
+        }
       } finally {
-        loadingState.style.display = "none";
+        if (loadingState) loadingState.style.display = "none";
+        setControlsBusy(false);
+        isRequestInFlight = false;
       }
     }
 
     function renderResults(data, mode) {
       const resultsDashboard = document.getElementById("resultsDashboard");
-      resultsDashboard.style.display = "block";
+      if (resultsDashboard) resultsDashboard.style.display = "block";
+
+      if (!data || typeof data !== "object") {
+        data = {};
+      }
 
       let summary = {};
       let sentimentAgg = {};
       let topics = [];
       let reviews = [];
-      let productTitle = "Product Reviews";
+      let productTitle = mode === "raw" ? "Raw Customer Reviews" : "Product Reviews";
       let price = "";
       currentReport = data;
 
-      // Unified data extraction across all modes (report, sentiment, raw)
-      summary = data.summary || {};
-      sentimentAgg = data.sentiment || data.aggregate_sentiment || {};
-      topics = data.topics || [];
-      reviews = data.reviews || [];
-      price = data.product_price || "";
-
-      // Raw array response fallback
+      // Raw array response fallback (/v1.0/reviews) vs structured object response
       if (Array.isArray(data)) {
         data.forEach(item => {
-          if (item.product_price) price = item.product_price;
-          else if (item.avg_rating || item.total_ratings) summary = item;
-          else if (item.review_content || item.review_score) reviews.push(item);
+          if (!item || typeof item !== "object") return;
+          if ("product_price" in item) {
+            price = item.product_price || "";
+          } else if (
+            "avg_rating" in item ||
+            "total_ratings" in item ||
+            ("review_title" in item && !("review_content" in item) && !("review_score" in item))
+          ) {
+            summary = item;
+          } else if ("review_content" in item || "review_score" in item) {
+            reviews.push(item);
+          }
         });
+      } else {
+        summary = (data.summary && typeof data.summary === "object") ? data.summary : {};
+        const rawSent = data.sentiment || data.aggregate_sentiment;
+        sentimentAgg = (rawSent && typeof rawSent === "object") ? rawSent : {};
+        topics = Array.isArray(data.topics) ? data.topics : [];
+        reviews = Array.isArray(data.reviews) ? data.reviews : [];
+        price = data.product_price || "";
       }
 
       currentReviews = reviews;
 
-      const prodSum = summary.product_summary || {};
-      const ratingStats = summary.rating_stats || {};
-      const controversyData = summary.controversy || {};
-      const certifiedData = summary.certified_buyers || {};
-      const helpfulData = summary.helpfulness || {};
+      // Reset review filter pills back to "All" on new data render
+      const filterPills = document.querySelectorAll(".filter-pill");
+      filterPills.forEach((pill, idx) => {
+        pill.classList.toggle("active", idx === 0);
+      });
 
-      let rawTitle = prodSum.title || summary.product_title || (summary.product_summary && summary.product_summary.title) || summary.review_title || "";
+      const prodSum = (summary.product_summary && typeof summary.product_summary === "object") ? summary.product_summary : {};
+      const ratingStats = (summary.rating_stats && typeof summary.rating_stats === "object") ? summary.rating_stats : {};
+      const controversyData = (summary.controversy && typeof summary.controversy === "object") ? summary.controversy : {};
+      const certifiedData = (summary.certified_buyers && typeof summary.certified_buyers === "object") ? summary.certified_buyers : {};
+      const helpfulData = (summary.helpfulness && typeof summary.helpfulness === "object") ? summary.helpfulness : {};
+
+      let rawTitle = String(prodSum.title || summary.product_title || summary.review_title || "");
       if (rawTitle.includes(":")) {
         const colonParts = rawTitle.split(":");
         if (["product reviews", "reviews", "flipkart"].includes(colonParts[0].trim().toLowerCase())) {
@@ -2423,12 +2585,13 @@
           rawTitle = colonParts[0].trim();
         }
       }
-      productTitle = rawTitle || "Product Reviews";
+      productTitle = rawTitle || (mode === "raw" ? "Raw Customer Reviews" : "Product Reviews");
 
       // Clean generic Flipkart tagline if present in productTitle
       const genericMarkers = ["buy products online", "all categories", "flipkart.com", "online at best price"];
-      const isGeneric = !productTitle || productTitle.toLowerCase() === "product reviews" || productTitle.toLowerCase() === "reviews" || genericMarkers.some(m => productTitle.toLowerCase().includes(m));
-      if (isGeneric) {
+      const lowerProdTitle = productTitle.toLowerCase();
+      const isGeneric = !productTitle || lowerProdTitle === "product reviews" || lowerProdTitle === "raw customer reviews" || lowerProdTitle === "reviews" || genericMarkers.some(m => lowerProdTitle.includes(m));
+      if (isGeneric && data.data_source !== "sample_data") {
         const inputUrl = document.getElementById("urlInput") ? document.getElementById("urlInput").value.trim() : "";
         if (inputUrl) {
           try {
@@ -2437,39 +2600,35 @@
             if (parts.length > 0) {
               const slug = parts[0].replace(/-/g, " ").trim();
               if (slug) {
-                productTitle = slug.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") + " Reviews";
+                productTitle = slug.split(" ").filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") + " Reviews";
               }
             }
-          } catch (e) {}
+          } catch (_e) {}
         }
       }
 
       // 1. Catalog Total Ratings
-      let rawRatings = prodSum.total_ratings || summary.total_ratings;
+      const rawRatings = prodSum.total_ratings || summary.total_ratings;
       let totalRatingsStr = "";
       if (rawRatings) {
         totalRatingsStr = String(rawRatings).replace(/&/g, "").replace(/\s+/g, " ").trim();
         if (!totalRatingsStr.toLowerCase().includes("rating")) {
           totalRatingsStr += " Ratings";
         }
-      } else if (reviews.length) {
-        totalRatingsStr = `${reviews.length} Ratings`;
       } else {
-        totalRatingsStr = "Ratings";
+        totalRatingsStr = `${reviews.length} Ratings`;
       }
 
       // 2. Catalog Total Reviews
-      let rawReviews = prodSum.total_reviews || summary.total_reviews;
+      const rawReviews = prodSum.total_reviews || summary.total_reviews;
       let totalReviewsStr = "";
       if (rawReviews) {
         totalReviewsStr = String(rawReviews).replace(/&/g, "").replace(/\s+/g, " ").trim();
         if (!totalReviewsStr.toLowerCase().includes("review")) {
           totalReviewsStr += " Reviews";
         }
-      } else if (reviews.length) {
-        totalReviewsStr = `${reviews.length} Reviews`;
       } else {
-        totalReviewsStr = "Reviews";
+        totalReviewsStr = `${reviews.length} Reviews`;
       }
 
       // 3. Exact count of Scraped Verified Reviews
@@ -2482,7 +2641,7 @@
 
       const reviewsBadge = document.getElementById("reviewsCountBadge");
       if (reviewsBadge) {
-        reviewsBadge.textContent = `(${scrapedCount} Verified Reviews Scraped)`;
+        reviewsBadge.textContent = `(${scrapedCount} Verified Reviews)`;
       }
 
       // Product meta tags
@@ -2498,7 +2657,7 @@
       const priceElem = document.getElementById("productPrice");
       if (priceElem) {
         if (price) {
-          priceElem.textContent = price;
+          priceElem.textContent = String(price);
           priceElem.style.display = "inline-block";
         } else {
           priceElem.style.display = "none";
@@ -2506,58 +2665,88 @@
       }
 
       // KPIs
-      const avgRatingVal = prodSum.avg_rating_flipkart || ratingStats.avg_rating || summary.avg_rating || summary.sample_avg_rating;
+      let avgRatingVal = prodSum.avg_rating_flipkart || ratingStats.avg_rating || summary.avg_rating || summary.sample_avg_rating;
+      if ((avgRatingVal === null || avgRatingVal === undefined || avgRatingVal === "") && reviews.length > 0) {
+        const validScores = reviews.map(r => parseReviewStar(r && r.review_score)).filter(s => s !== null);
+        if (validScores.length > 0) {
+          const meanScore = validScores.reduce((acc, s) => acc + s, 0) / validScores.length;
+          avgRatingVal = meanScore.toFixed(2);
+        }
+      }
       const kpiAvg = document.getElementById("kpiAvgRating");
-      if (kpiAvg) kpiAvg.textContent = (avgRatingVal != null && avgRatingVal !== "") ? `${avgRatingVal} ★` : "--";
+      if (kpiAvg) {
+        const avgStr = (avgRatingVal != null && String(avgRatingVal).trim() !== "") ? String(avgRatingVal).trim() : "";
+        kpiAvg.textContent = avgStr ? (avgStr.includes("★") ? avgStr : `${avgStr} ★`) : "--";
+      }
 
-      const posPct = sentimentAgg.positive_pct != null ? `${sentimentAgg.positive_pct}%` : "--";
+      const fmtPct = (v) => (v != null && v !== "" && Number.isFinite(Number(v))) ? `${Number(v)}%` : "--";
+
       const kpiPos = document.getElementById("kpiPositivePct");
-      if (kpiPos) kpiPos.textContent = posPct;
+      if (kpiPos) kpiPos.textContent = fmtPct(sentimentAgg.positive_pct);
 
-      const negPct = sentimentAgg.negative_pct != null ? `${sentimentAgg.negative_pct}%` : "--";
       const kpiNeg = document.getElementById("kpiNegativePct");
-      if (kpiNeg) kpiNeg.textContent = negPct;
+      if (kpiNeg) kpiNeg.textContent = fmtPct(sentimentAgg.negative_pct);
 
-      const neuPct = sentimentAgg.neutral_pct != null ? `${sentimentAgg.neutral_pct}%` : "--";
       const kpiNeu = document.getElementById("kpiNeutralPct");
-      if (kpiNeu) kpiNeu.textContent = neuPct;
+      if (kpiNeu) kpiNeu.textContent = fmtPct(sentimentAgg.neutral_pct);
 
-      const mismatchCount = (data.score_text_mismatches ? data.score_text_mismatches.length : (sentimentAgg.mismatch_count || 0));
+      // Prefer aggregate sentimentAgg.mismatch_count over data.score_text_mismatches (which is capped at top 10)
+      let mismatchCount = "--";
+      if (sentimentAgg.mismatch_count != null && Number.isFinite(Number(sentimentAgg.mismatch_count))) {
+        mismatchCount = Number(sentimentAgg.mismatch_count);
+      } else if (reviews.length > 0 && reviews.some(r => r && "score_text_mismatch" in r)) {
+        mismatchCount = reviews.filter(r => Boolean(r && r.score_text_mismatch)).length;
+      } else if (Array.isArray(data.score_text_mismatches)) {
+        mismatchCount = data.score_text_mismatches.length;
+      }
       const kpiMismatch = document.getElementById("kpiMismatchCount");
       if (kpiMismatch) kpiMismatch.textContent = mismatchCount;
 
       const kpiMismatchRatio = document.getElementById("kpiMismatchPct");
       if (kpiMismatchRatio) {
-        kpiMismatchRatio.textContent = sentimentAgg.mismatch_percentage != null ? `${sentimentAgg.mismatch_percentage}%` : "--";
+        kpiMismatchRatio.textContent = fmtPct(sentimentAgg.mismatch_percentage);
       }
 
       const kpiAvgScore = document.getElementById("kpiAvgScore");
       if (kpiAvgScore) {
-        kpiAvgScore.textContent = sentimentAgg.avg_sentiment_score != null ? sentimentAgg.avg_sentiment_score.toFixed(2) : "--";
+        const rawAvgSent = sentimentAgg.avg_sentiment_score;
+        kpiAvgScore.textContent = (rawAvgSent != null && rawAvgSent !== "" && Number.isFinite(Number(rawAvgSent)))
+          ? Number(rawAvgSent).toFixed(2)
+          : "--";
       }
 
-      const controversyVal = controversyData.score != null ? controversyData.score.toFixed(2) : (summary.controversy_score != null ? summary.controversy_score.toFixed(2) : "--");
+      const rawControversy = controversyData.score != null ? controversyData.score : summary.controversy_score;
+      const controversyVal = (rawControversy != null && rawControversy !== "" && Number.isFinite(Number(rawControversy)))
+        ? Number(rawControversy).toFixed(2)
+        : "--";
       const kpiControversy = document.getElementById("kpiControversy");
       if (kpiControversy) kpiControversy.textContent = controversyVal;
 
-      const certifiedPct = certifiedData.percentage != null ? `${Math.round(certifiedData.percentage)}%` : (
-        summary.certified_buyer_pct != null ? `${summary.certified_buyer_pct}%` : (
-          reviews.length > 0 ? `${Math.round((reviews.filter(r => r.certified_buyer).length / reviews.length) * 100)}%` : "--"
-        )
-      );
+      let certifiedPct = "--";
+      if (certifiedData.percentage != null && Number.isFinite(Number(certifiedData.percentage))) {
+        certifiedPct = `${Math.round(Number(certifiedData.percentage))}%`;
+      } else if (summary.certified_buyer_pct != null && Number.isFinite(Number(summary.certified_buyer_pct))) {
+        certifiedPct = `${Math.round(Number(summary.certified_buyer_pct))}%`;
+      } else if (reviews.length > 0) {
+        const certCount = reviews.filter(r => r && isCertifiedBuyer(r.certified_buyer)).length;
+        certifiedPct = `${Math.round((certCount / reviews.length) * 100)}%`;
+      }
       const kpiCert = document.getElementById("kpiCertifiedBuyers");
       if (kpiCert) kpiCert.textContent = certifiedPct;
 
-      const helpfulRatio = helpfulData.avg_helpfulness_ratio != null 
-        ? `${Math.round(helpfulData.avg_helpfulness_ratio * 100)}%`
+      const helpfulRatio = (helpfulData.avg_helpfulness_ratio != null && Number.isFinite(Number(helpfulData.avg_helpfulness_ratio)))
+        ? `${Math.round(Number(helpfulData.avg_helpfulness_ratio) * 100)}%`
         : (() => {
-            let totalUp = 0;
-            let totalDown = 0;
+            const ratios = [];
             reviews.forEach(r => {
-              totalUp += parseInt(String(r.upvote || 0).replace(/,/g, "")) || 0;
-              totalDown += parseInt(String(r.downvote || 0).replace(/,/g, "")) || 0;
+              if (!r) return;
+              const up = Math.max(0, parseInt(String(r.upvote ?? 0).replace(/,/g, ""), 10) || 0);
+              const down = Math.max(0, parseInt(String(r.downvote ?? 0).replace(/,/g, ""), 10) || 0);
+              if (up + down > 0) ratios.push(up / (up + down));
             });
-            return (totalUp + totalDown) > 0 ? `${Math.round((totalUp / (totalUp + totalDown)) * 100)}%` : "--";
+            if (!ratios.length) return "--";
+            const meanRatio = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+            return `${Math.round(meanRatio * 100)}%`;
           })();
       const kpiHelp = document.getElementById("kpiHelpfulness");
       if (kpiHelp) kpiHelp.textContent = helpfulRatio;
@@ -2569,8 +2758,8 @@
       if (document.getElementById("recencyChart")) renderRecencyChart(reviews);
       if (document.getElementById("topicsContainer")) renderTopics(topics);
       if (document.getElementById("positivePhrasesContainer") || document.getElementById("sentimentPositivePhrasesContainer")) {
-        const posPhrases = data.positive_ngrams || data.positive_bigrams || [];
-        const negPhrases = data.negative_ngrams || data.negative_bigrams || [];
+        const posPhrases = Array.isArray(data.positive_ngrams) ? data.positive_ngrams : (Array.isArray(data.positive_bigrams) ? data.positive_bigrams : []);
+        const negPhrases = Array.isArray(data.negative_ngrams) ? data.negative_ngrams : (Array.isArray(data.negative_bigrams) ? data.negative_bigrams : []);
         renderPhrases(posPhrases, negPhrases);
       }
       if (document.getElementById("geoTableBody")) renderGeoTable(data.geographic || summary.geographic || {});
@@ -2584,21 +2773,52 @@
       if (!container) return;
       container.innerHTML = "";
 
-      const prodSum = summary.product_summary || {};
-      const distribution = prodSum.star_distribution_flipkart || summary.star_distribution || {
-        "5": summary["5"] || 0,
-        "4": summary["4"] || 0,
-        "3": summary["3"] || 0,
-        "2": summary["2"] || 0,
-        "1": summary["1"] || 0,
+      const safeSummary = (summary && typeof summary === "object") ? summary : {};
+      const prodSum = (safeSummary.product_summary && typeof safeSummary.product_summary === "object") ? safeSummary.product_summary : {};
+      const rawFlipkartDist = prodSum.star_distribution_flipkart || safeSummary.star_distribution || {
+        "5": safeSummary["5"],
+        "4": safeSummary["4"],
+        "3": safeSummary["3"],
+        "2": safeSummary["2"],
+        "1": safeSummary["1"],
       };
 
-      const numVal = (v) => parseInt(String(v || 0).replace(/,/g, "")) || 0;
-      const total = Object.values(distribution).reduce((acc, v) => acc + numVal(v), 0) || 1;
+      const numVal = (v) => {
+        if (v && typeof v === "object" && "count" in v) {
+          return Math.max(0, parseInt(String(v.count ?? 0).replace(/,/g, ""), 10) || 0);
+        }
+        return Math.max(0, parseInt(String(v ?? 0).replace(/,/g, ""), 10) || 0);
+      };
+
+      const countsByStar = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+      for (let star = 5; star >= 1; star--) {
+        countsByStar[star] = numVal(rawFlipkartDist[star] ?? rawFlipkartDist[String(star)]);
+      }
+
+      let sumCounts = Object.values(countsByStar).reduce((acc, v) => acc + v, 0);
+
+      // Fall back to computed sample distribution when Flipkart catalog histogram is absent
+      if (sumCounts === 0 && safeSummary.rating_stats && safeSummary.rating_stats.distribution) {
+        const rsDist = safeSummary.rating_stats.distribution;
+        for (let star = 5; star >= 1; star--) {
+          countsByStar[star] = numVal(rsDist[`${star}_star`] ?? rsDist[star] ?? rsDist[String(star)]);
+        }
+        sumCounts = Object.values(countsByStar).reduce((acc, v) => acc + v, 0);
+      }
+
+      if (sumCounts === 0 && Array.isArray(currentReviews) && currentReviews.length > 0) {
+        currentReviews.forEach(r => {
+          const s = parseReviewStar(r && r.review_score);
+          if (s !== null) countsByStar[s]++;
+        });
+        sumCounts = Object.values(countsByStar).reduce((acc, v) => acc + v, 0);
+      }
+
+      const total = sumCounts || 1;
 
       for (let star = 5; star >= 1; star--) {
-        const count = numVal(distribution[star] || distribution[String(star)]);
-        const pct = Math.round((count / total) * 100);
+        const count = countsByStar[star];
+        const pct = sumCounts > 0 ? Math.min(100, Math.max(0, Math.round((count / total) * 100))) : 0;
 
         const row = document.createElement("div");
         row.className = "rating-row";
@@ -2615,11 +2835,12 @@
 
     function renderSentimentChart(sentiment) {
       const canvas = document.getElementById("sentimentChart");
-      if (!canvas) return;
+      if (!canvas || typeof Chart === "undefined") return;
       const ctx = canvas.getContext("2d");
       if (sentimentChartInstance) sentimentChartInstance.destroy();
 
-      const dist = sentiment.sentiment_distribution || { POSITIVE: 0, NEGATIVE: 0, NEUTRAL: 0 };
+      const safeSent = (sentiment && typeof sentiment === "object") ? sentiment : {};
+      const dist = safeSent.sentiment_distribution || { POSITIVE: 0, NEGATIVE: 0, NEUTRAL: 0 };
       const labels = ["Positive", "Neutral", "Negative"];
       const values = [dist.POSITIVE || 0, dist.NEUTRAL || 0, dist.NEGATIVE || 0];
 
@@ -2655,7 +2876,7 @@
 
     function renderRatingVsSentimentChart(reviews) {
       const canvas = document.getElementById("ratingVsSentimentChart");
-      if (!canvas) return;
+      if (!canvas || typeof Chart === "undefined") return;
       const ctx = canvas.getContext("2d");
       if (ratingVsSentimentChartInstance) ratingVsSentimentChartInstance.destroy();
 
@@ -2667,12 +2888,15 @@
         "1★": { pos: 0, neg: 0, neu: 0 } 
       };
 
-      reviews.forEach(r => {
-        const star = `${r.review_score || '5'}★`;
+      (Array.isArray(reviews) ? reviews : []).forEach(r => {
+        if (!r) return;
+        const parsedStar = parseReviewStar(r.review_score);
+        if (parsedStar === null) return;
+        const star = `${parsedStar}★`;
         if (ratingBuckets[star]) {
-          const sent = (r.sentiment_label || 'NEUTRAL').toUpperCase();
-          if (sent === 'POSITIVE') ratingBuckets[star].pos++;
-          else if (sent === 'NEGATIVE') ratingBuckets[star].neg++;
+          const sent = String(r.sentiment_label || "NEUTRAL").trim().toUpperCase();
+          if (sent === "POSITIVE") ratingBuckets[star].pos++;
+          else if (sent === "NEGATIVE") ratingBuckets[star].neg++;
           else ratingBuckets[star].neu++;
         }
       });
@@ -2697,7 +2921,7 @@
           maintainAspectRatio: false,
           scales: {
             x: { stacked: true, grid: { color: "#E5E2D9" }, ticks: { color: "#77796F", font: { weight: 600 } } },
-            y: { stacked: true, grid: { color: "#E5E2D9" }, ticks: { color: "#77796F" } }
+            y: { beginAtZero: true, stacked: true, grid: { color: "#E5E2D9" }, ticks: { color: "#77796F", precision: 0 } }
           },
           plugins: {
             legend: { position: "bottom", labels: { color: "#77796F", boxWidth: 10, font: { weight: 600 } } }
@@ -2708,27 +2932,40 @@
 
     function renderRecencyChart(reviews) {
       const canvas = document.getElementById("recencyChart");
-      if (!canvas) return;
+      if (!canvas || typeof Chart === "undefined") return;
       const ctx = canvas.getContext("2d");
       if (recencyChartInstance) recencyChartInstance.destroy();
 
+      const safeReviews = Array.isArray(reviews) ? reviews : [];
       const counts = {};
-      reviews.forEach(r => {
-        const d = r.reviewer_date ? r.reviewer_date.trim() : "Recent";
+      safeReviews.forEach(r => {
+        if (!r) return;
+        const d = (r.reviewer_date && String(r.reviewer_date).trim()) ? String(r.reviewer_date).trim() : "Undated";
         counts[d] = (counts[d] || 0) + 1;
       });
 
-      const sortedEntries = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 7);
-      const labels = sortedEntries.map(e => e[0]);
-      const data = sortedEntries.map(e => e[1]);
+      // Take top 10 date buckets by volume, then sort chronologically (oldest -> newest) for timeline accuracy
+      const topEntries = Object.entries(counts)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10)
+        .map(([label, cnt]) => ({ label, cnt, ts: parseReviewDateMs(label) }))
+        .sort((a, b) => {
+          if (a.ts !== null && b.ts !== null) return a.ts - b.ts;
+          if (a.ts !== null) return -1;
+          if (b.ts !== null) return 1;
+          return a.label.localeCompare(b.label);
+        });
+
+      const labels = topEntries.length ? topEntries.map(e => e.label) : ["No Reviews"];
+      const data = topEntries.length ? topEntries.map(e => e.cnt) : [0];
 
       recencyChartInstance = new Chart(ctx, {
         type: "line",
         data: {
-          labels: labels.length ? labels : ["Recent", "1 mo ago", "3 mos ago"],
+          labels: labels,
           datasets: [{
             label: "Reviews Volume",
-            data: data.length ? data : [8, 16, 5],
+            data: data,
             borderColor: "#566344",
             backgroundColor: "rgba(86, 99, 68, 0.12)",
             tension: 0.35,
@@ -2742,7 +2979,7 @@
           maintainAspectRatio: false,
           scales: {
             x: { grid: { color: "#E5E2D9" }, ticks: { color: "#77796F", font: { weight: 600 } } },
-            y: { grid: { color: "#E5E2D9" }, ticks: { color: "#77796F" } }
+            y: { beginAtZero: true, grid: { color: "#E5E2D9" }, ticks: { color: "#77796F", precision: 0 } }
           },
           plugins: {
             legend: { display: false }
@@ -2765,13 +3002,17 @@
       if (!posContainers.length && !negContainers.length) return;
 
       const makePhraseItem = (item, isPos) => {
-        const phrase = item.ngram || item.phrase || item;
-        const count = item.count || item.frequency || "";
+        const isObj = item && typeof item === "object";
+        const phrase = isObj ? (item.ngram || item.phrase || "") : String(item ?? "");
+        const rawCount = isObj ? (item.count ?? item.frequency) : null;
+        const count = (rawCount !== null && rawCount !== undefined && rawCount !== "")
+          ? Math.max(0, parseInt(rawCount, 10) || 0)
+          : 0;
         const div = document.createElement("div");
         div.className = `phrase-item ${isPos ? 'pos' : 'neg'}`;
         div.innerHTML = `
           <span style="font-weight: 600; color: var(--text-charcoal);">"${escapeHtml(String(phrase))}"</span>
-          ${count ? `<span style="color: var(--text-muted); font-family: var(--font-mono); font-size: 0.78rem;">${count}x</span>` : ''}
+          ${count > 0 ? `<span style="color: var(--text-muted); font-family: var(--font-mono); font-size: 0.78rem;">${count}x</span>` : ''}
         `;
         return div;
       };
@@ -2806,13 +3047,20 @@
       }
 
       topics.forEach(t => {
+        if (!t || typeof t !== "object") return;
         const badge = document.createElement("div");
         badge.className = "topic-pill";
-        const dotClass = t.sentiment_label === "POSITIVE" ? "pos" : (t.sentiment_label === "NEGATIVE" ? "neg" : "neu");
+        const labelUpper = String(t.sentiment_label || "").trim().toUpperCase();
+        const dotClass = labelUpper === "POSITIVE" ? "pos" : (labelUpper === "NEGATIVE" ? "neg" : "neu");
+        const topicName = t.topic || t.keyword || "";
+        const rawMentions = t.mentions ?? t.count ?? t.frequency;
+        const mentions = (rawMentions !== null && rawMentions !== undefined && rawMentions !== "")
+          ? Math.max(0, parseInt(rawMentions, 10) || 0)
+          : 0;
         badge.innerHTML = `
           <span class="topic-dot ${dotClass}"></span>
-          <span>${escapeHtml(t.topic)}</span>
-          <span style="color: var(--text-muted); font-size: 0.76rem; font-family: var(--font-mono);">(${t.count || t.frequency || 1})</span>
+          <span>${escapeHtml(topicName)}</span>
+          <span style="color: var(--text-muted); font-size: 0.76rem; font-family: var(--font-mono);">(${mentions})</span>
         `;
         container.appendChild(badge);
       });
@@ -2824,11 +3072,11 @@
       tbody.innerHTML = "";
 
       let items = [];
-      if (geo) {
+      if (geo && typeof geo === "object") {
         if (Array.isArray(geo.by_state) && geo.by_state.length > 0) {
           items = geo.by_state.map(s => ({
             location: s.state,
-            count: s.review_count || s.count || 0,
+            count: s.review_count ?? s.count ?? 0,
             avg_rating: s.avg_rating,
             share: s.share_of_reviews
           }));
@@ -2837,7 +3085,7 @@
         } else if (Array.isArray(geo.top_cities) && geo.top_cities.length > 0) {
           items = geo.top_cities.map(c => ({
             location: c.city,
-            count: c.review_count || c.count || 0,
+            count: c.review_count ?? c.count ?? 0,
             avg_rating: c.avg_rating,
             share: c.share_of_reviews
           }));
@@ -2850,12 +3098,17 @@
       }
 
       items.slice(0, 8).forEach(item => {
+        if (!item || typeof item !== "object") return;
         const tr = document.createElement("tr");
-        const count = item.count || 0;
-        const sharePct = item.share != null
-          ? Number(item.share).toFixed(1)
+        const count = Math.max(0, parseInt(item.count ?? item.review_count ?? 0, 10) || 0);
+        const shareNum = Number(item.share ?? item.share_of_reviews);
+        const sharePct = (item.share != null || item.share_of_reviews != null) && Number.isFinite(shareNum)
+          ? shareNum.toFixed(1)
           : (currentReviews.length ? ((count / currentReviews.length) * 100).toFixed(1) : "0.0");
-        const avgRating = item.avg_rating != null ? Number(item.avg_rating).toFixed(1) : "--";
+        const avgNum = Number(item.avg_rating);
+        const avgRating = (item.avg_rating != null && item.avg_rating !== "" && Number.isFinite(avgNum))
+          ? avgNum.toFixed(1)
+          : "--";
         tr.innerHTML = `
           <td style="font-weight: 600; color: var(--text-charcoal);">${escapeHtml(item.location || item.state || item.city || "Unknown")}</td>
           <td style="font-family: var(--font-mono);">${count}</td>
@@ -2869,31 +3122,41 @@
     function renderReviewsFeed(reviews) {
       const feed = document.getElementById("reviewsFeed");
       const badge = document.getElementById("reviewsCountBadge");
-      if (badge) badge.textContent = `(${reviews.length} Verified Reviews)`;
+      const safeReviews = Array.isArray(reviews) ? reviews : [];
+      if (badge) badge.textContent = `(${safeReviews.length} Verified Reviews)`;
       if (!feed) return;
       feed.innerHTML = "";
 
-      if (!reviews || reviews.length === 0) {
-        feed.innerHTML = '<div style="padding: 32px; text-align: center; color: var(--text-muted);">No customer reviews found matching the selected filter.</div>';
+      if (safeReviews.length === 0) {
+        const emptyMsg = (currentReviews.length === 0 && currentReport && typeof currentReport.message === "string" && currentReport.message.trim())
+          ? escapeHtml(currentReport.message.trim())
+          : (currentReviews.length === 0
+              ? "No customer reviews were found for this product URL."
+              : "No customer reviews found matching the selected filter.");
+        feed.innerHTML = `<div style="padding: 32px; text-align: center; color: var(--text-muted);">${emptyMsg}</div>`;
         return;
       }
 
-      reviews.forEach(r => {
+      safeReviews.forEach(r => {
+        if (!r || typeof r !== "object") return;
         const item = document.createElement("div");
         item.className = "review-card";
 
-        const score = parseInt(r.review_score) || 0;
-        const scoreClass = score >= 4 ? "" : (score === 3 ? "mid" : "low");
+        const parsedScore = parseReviewStar(r.review_score);
+        const scoreDisplay = parsedScore !== null ? `${parsedScore} ★` : "-- ★";
+        const scoreClass = parsedScore === null ? "mid" : (parsedScore >= 4 ? "" : (parsedScore === 3 ? "mid" : "low"));
 
-        const sentiment = r.sentiment_label ? `
-          <span class="review-badge-sentiment ${r.sentiment_label === 'POSITIVE' ? 'pos' : (r.sentiment_label === 'NEGATIVE' ? 'neg' : 'neu')}">${r.sentiment_label}</span>
+        const sentUpper = r.sentiment_label ? String(r.sentiment_label).trim().toUpperCase() : "";
+        const sentClass = sentUpper === "POSITIVE" ? "pos" : (sentUpper === "NEGATIVE" ? "neg" : "neu");
+        const sentiment = sentUpper ? `
+          <span class="review-badge-sentiment ${sentClass}">${escapeHtml(sentUpper)}</span>
         ` : '';
 
         const mismatch = r.score_text_mismatch ? `
           <span class="mismatch-alert-tag">⚠️ Score/Text Contradiction</span>
         ` : '';
 
-        const certified = r.certified_buyer ? `
+        const certified = isCertifiedBuyer(r.certified_buyer) ? `
           <span class="certified-check">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <polyline points="20 6 9 17 4 12"></polyline>
@@ -2902,17 +3165,25 @@
           </span>
         ` : '';
 
+        const upvoteText = (r.upvote !== null && r.upvote !== undefined && String(r.upvote).trim() !== "")
+          ? escapeHtml(String(r.upvote).trim())
+          : "0";
+        const downvoteText = (r.downvote !== null && r.downvote !== undefined && String(r.downvote).trim() !== "")
+          ? escapeHtml(String(r.downvote).trim())
+          : "0";
+        const cleanLocation = r.reviewer_location ? String(r.reviewer_location).replace(/^[,\s]+|[,\s]+$/g, "") : "";
+
         item.innerHTML = `
           <div class="review-card-top">
             <div class="review-score-title">
-              <span class="star-badge ${scoreClass}">${score} ★</span>
+              <span class="star-badge ${scoreClass}">${scoreDisplay}</span>
               <span class="review-headline">${escapeHtml(r.review_title || "Customer Review")}</span>
               ${sentiment}
               ${mismatch}
             </div>
             <div class="vote-counters">
-              <span>👍 ${r.upvote || 0}</span>
-              <span>👎 ${r.downvote || 0}</span>
+              <span>👍 ${upvoteText}</span>
+              <span>👎 ${downvoteText}</span>
             </div>
           </div>
           <div class="review-body-text">${escapeHtml(r.review_content || "No review content provided.")}</div>
@@ -2920,7 +3191,7 @@
             <div class="reviewer-identity">
               <span style="font-weight: 600; color: var(--text-charcoal);">${escapeHtml(r.reviewer_name || "Flipkart Customer")}</span>
               ${certified}
-              <span>${escapeHtml(r.reviewer_location ? r.reviewer_location.replace(/^,\s*/, '') : '')}</span>
+              <span>${escapeHtml(cleanLocation)}</span>
             </div>
             <div>${escapeHtml(r.reviewer_date || '')}</div>
           </div>
@@ -2937,19 +3208,29 @@
         renderReviewsFeed(currentReviews);
       } else if (type === "critical") {
         renderReviewsFeed(currentReviews.filter(r => {
-          const s = parseInt(r.review_score);
+          const s = parseReviewStar(r && r.review_score);
           return s === 1 || s === 2;
         }));
       } else if (type === "mismatch") {
-        renderReviewsFeed(currentReviews.filter(r => r.score_text_mismatch));
+        renderReviewsFeed(currentReviews.filter(r => Boolean(r && r.score_text_mismatch)));
       } else {
-        renderReviewsFeed(currentReviews.filter(r => String(r.review_score) === String(type)));
+        const targetStar = parseInt(type, 10);
+        renderReviewsFeed(currentReviews.filter(r => parseReviewStar(r && r.review_score) === targetStar));
       }
     }
 
+    function sanitizeCsvCell(val) {
+      if (val === undefined || val === null) return "";
+      if (typeof val === "number") return Number.isFinite(val) ? String(val) : "";
+      if (typeof val === "boolean") return String(val);
+      const str = String(val);
+      if (/^[\t\r\n]/.test(str) || /^\s*[=+\-@]/.test(str)) {
+        return `'${str}`;
+      }
+      return str;
+    }
+
     function convertReviewsToCsv(reviews) {
-      if (!reviews || !reviews.length) return "";
-      
       const columns = [
         "review_id",
         "review_score",
@@ -2968,12 +3249,13 @@
       ];
 
       const header = columns.join(",");
+      if (!Array.isArray(reviews) || !reviews.length) return header;
+
       const rows = reviews.map(r => {
+        const safeRow = (r && typeof r === "object") ? r : {};
         return columns.map(col => {
-          let val = r[col];
-          if (val === undefined || val === null) val = "";
-          val = String(val).replace(/"/g, '""');
-          return `"${val}"`;
+          const sanitized = sanitizeCsvCell(safeRow[col]).replace(/"/g, '""');
+          return `"${sanitized}"`;
         }).join(",");
       });
 
@@ -2981,11 +3263,16 @@
     }
 
     function exportData(format) {
-      if (format === "csv") {
-        if (!currentReviews || !currentReviews.length) {
-          alert("No reviews available to export. Please run a scrape first.");
-          return;
+      const errorBox = document.getElementById("errorBox");
+      if (!currentReviews || !currentReviews.length) {
+        if (errorBox) {
+          errorBox.textContent = "No reviews available to export. Please run an analysis first.";
+          errorBox.style.display = "block";
         }
+        return;
+      }
+
+      if (format === "csv") {
         const csvText = "\uFEFF" + convertReviewsToCsv(currentReviews);
         const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
         const downloadUrl = URL.createObjectURL(blob);
@@ -3015,7 +3302,7 @@
     }
 
     function escapeHtml(str) {
-      if (!str) return "";
+      if (str === null || str === undefined) return "";
       return String(str)
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")

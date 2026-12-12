@@ -731,9 +731,11 @@ class TestExport(unittest.TestCase):
         self.assertEqual(len(lines), len(SAMPLE_REVIEWS_5) + 1)
 
     def test_reviews_to_csv_empty(self):
-        from analytics.export import reviews_to_csv
+        from analytics.export import STANDARD_REVIEW_FIELDS, reviews_to_csv
         result = reviews_to_csv([])
-        self.assertEqual(result, "")
+        lines = [line.strip() for line in result.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0], ",".join(STANDARD_REVIEW_FIELDS))
 
     def test_generate_report_structure(self):
         from analytics.export import generate_report
@@ -1283,6 +1285,467 @@ class TestMathematicalAccuracy(unittest.TestCase):
         pos = result["rating_stats"]["positive_reviews_pct"]
         neg = result["rating_stats"]["negative_reviews_pct"]
         self.assertLessEqual(pos + neg, 100.0)
+
+
+# ===========================================================================
+# Deep Audit & Edge-Case Hardening Tests
+# ===========================================================================
+
+class TestSentimentHardening(unittest.TestCase):
+    """Targeted regression tests for thread-safety, contractions, and score parsing in sentiment.py."""
+
+    def test_get_analyzer_thread_safe_singleton_initialization(self):
+        """Concurrent threads must initialize SentimentIntensityAnalyzer once AFTER lexicon update."""
+        import threading
+        import time
+        from unittest.mock import patch
+        import analytics.sentiment as sent_mod
+
+        init_calls = []
+        init_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        class DummyAnalyzer:
+            def __init__(self):
+                with init_lock:
+                    init_calls.append(1)
+                time.sleep(0.02)
+                self.lexicon = {}
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=2.0)
+                inst = sent_mod._get_analyzer()
+                # Every thread must observe the domain lexicon already populated
+                assert "overheating" in inst.lexicon
+                results.append(inst)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(sent_mod, "_analyzer", None), patch.object(
+            sent_mod, "SentimentIntensityAnalyzer", DummyAnalyzer
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(init_calls), 1)
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(r is results[0] for r in results))
+
+    def test_curly_apostrophes_and_numeric_html_entities_preserve_negation(self):
+        """Curly apostrophes and &#39;/&rsquo; entities must not break contractions like isn't / don't."""
+        from analytics.sentiment import analyze_single
+
+        res_curly = analyze_single("It isn\u2019t good at all")
+        self.assertEqual(res_curly["label"], "NEGATIVE")
+        self.assertLess(res_curly["compound"], 0.0)
+
+        res_entity = analyze_single("Don&#39;t buy, it isn&rsquo;t worth it")
+        self.assertEqual(res_entity["label"], "NEGATIVE")
+        self.assertLess(res_entity["compound"], 0.0)
+
+    def test_analyze_single_none_body_with_title_and_non_string_inputs(self):
+        """None body with a valid title must not inject literal 'None'; non-strings must not crash."""
+        from analytics.sentiment import analyze_single
+
+        res = analyze_single(None, "Superb product")
+        self.assertEqual(res["label"], "POSITIVE")
+        self.assertEqual(analyze_single(True, False)["label"], "NEUTRAL")
+        self.assertIn(analyze_single(12345)["label"], ("POSITIVE", "NEGATIVE", "NEUTRAL"))
+
+    def test_mismatch_float_strings_booleans_and_out_of_range(self):
+        """detect_score_text_mismatch must support float scores ('4.0', 4.7) and reject booleans / >5 floats."""
+        from analytics.sentiment import detect_score_text_mismatch
+
+        self.assertTrue(detect_score_text_mismatch("4.0", "NEGATIVE"))
+        self.assertTrue(detect_score_text_mismatch(5.0, "NEGATIVE"))
+        self.assertTrue(detect_score_text_mismatch("4.7", "NEGATIVE"))
+        self.assertTrue(detect_score_text_mismatch("1.0", "POSITIVE"))
+        self.assertTrue(detect_score_text_mismatch(1.5, "POSITIVE"))
+        self.assertTrue(detect_score_text_mismatch(5, "negative"))
+
+        # Booleans and out-of-range / non-finite floats must return False (no truncation of 5.7 -> 5)
+        self.assertFalse(detect_score_text_mismatch(True, "POSITIVE"))
+        self.assertFalse(detect_score_text_mismatch(False, "POSITIVE"))
+        self.assertFalse(detect_score_text_mismatch("5.7", "NEGATIVE"))
+        self.assertFalse(detect_score_text_mismatch("0.9", "POSITIVE"))
+        self.assertFalse(detect_score_text_mismatch("-1", "POSITIVE"))
+        self.assertFalse(detect_score_text_mismatch(float("nan"), "NEGATIVE"))
+        self.assertFalse(detect_score_text_mismatch(float("inf"), "NEGATIVE"))
+
+    def test_analyze_batch_does_not_mutate_input_dicts(self):
+        """analyze_batch must not mutate input review dicts or share nested mutable references."""
+        from analytics.sentiment import analyze_batch
+
+        original = [
+            {
+                "review_id": "m1",
+                "review_score": "5.0",
+                "review_title": "Great",
+                "review_content": "Awesome battery",
+                "tags": ["verified"],
+            }
+        ]
+        results = analyze_batch(original)
+        self.assertNotIn("sentiment_label", original[0])
+        results[0]["tags"].append("mutated")
+        self.assertEqual(original[0]["tags"], ["verified"])
+
+    def test_aggregate_sentiment_empty_and_malformed_schema_consistency(self):
+        """aggregate_sentiment([]) must include all percentage/stat keys; None labels/scores must not crash."""
+        from analytics.sentiment import aggregate_sentiment
+
+        empty_agg = aggregate_sentiment([])
+        for key in (
+            "total_reviews_analyzed",
+            "avg_sentiment_score",
+            "median_sentiment_score",
+            "sentiment_std_dev",
+            "sentiment_distribution",
+            "positive_pct",
+            "negative_pct",
+            "neutral_pct",
+            "mismatch_count",
+            "mismatch_percentage",
+        ):
+            self.assertIn(key, empty_agg)
+
+        malformed = aggregate_sentiment([{"sentiment_label": None, "sentiment_score": None}])
+        self.assertEqual(malformed["sentiment_distribution"]["NEUTRAL"], 1)
+        self.assertEqual(malformed["neutral_pct"], 100.0)
+        self.assertEqual(malformed["positive_pct"], 0.0)
+
+
+class TestSummaryHardening(unittest.TestCase):
+    """Targeted regression tests for float scores, booleans, dates, rounding, and geo parsing in summary.py."""
+
+    def test_safe_int_and_safe_float_reject_booleans_and_non_finite(self):
+        from analytics.summary import _safe_float, _safe_int
+
+        self.assertEqual(_safe_int(True), 0)
+        self.assertEqual(_safe_int(False), 0)
+        self.assertEqual(_safe_int("inf"), 0)
+        self.assertEqual(_safe_int("-inf"), 0)
+        self.assertEqual(_safe_int("nan"), 0)
+        self.assertEqual(_safe_int("1e500"), 0)
+
+        self.assertEqual(_safe_float(True), 0.0)
+        self.assertEqual(_safe_float(False), 0.0)
+        self.assertEqual(_safe_float("inf"), 0.0)
+        self.assertEqual(_safe_float("nan"), 0.0)
+
+    def test_float_scores_not_truncated_and_out_of_range_rejected(self):
+        """Fractional ratings like '4.7' must preserve 4.7 average and bucket to 5★; '5.7' and True must be rejected."""
+        from analytics.summary import compute_summary
+
+        reviews = [
+            {"review_score": "4.7", "review_content": "Great"},
+            {"review_score": 4.7, "review_content": "Superb"},
+            {"review_score": "5.7", "review_content": "Invalid > 5"},
+            {"review_score": "0.9", "review_content": "Invalid < 1"},
+            {"review_score": "-3", "review_content": "Invalid negative"},
+            {"review_score": True, "review_content": "Invalid boolean"},
+        ]
+        res = compute_summary(reviews)
+        self.assertEqual(res["reviews_with_valid_scores"], 2)
+        self.assertEqual(res["rating_stats"]["avg_rating"], 4.7)
+        self.assertEqual(res["rating_stats"]["distribution"]["5_star"]["count"], 2)
+        self.assertEqual(res["rating_stats"]["distribution"]["4_star"]["count"], 0)
+
+    def test_negative_votes_clamped_in_helpfulness(self):
+        """Negative upvote/downvote inputs must be clamped to 0 so helpfulness stays in [0, 1]."""
+        from analytics.summary import compute_summary
+
+        reviews = [
+            {"review_score": "5", "upvote": "10", "downvote": "-5"},
+            {"review_score": "2", "upvote": "-8", "downvote": "4"},
+        ]
+        res = compute_summary(reviews)
+        self.assertEqual(res["helpfulness"]["total_upvotes"], 10)
+        self.assertEqual(res["helpfulness"]["total_downvotes"], 4)
+        ratio = res["helpfulness"]["avg_helpfulness_ratio"]
+        self.assertGreaterEqual(ratio, 0.0)
+        self.assertLessEqual(ratio, 1.0)
+        self.assertAlmostEqual(ratio, 0.5, places=4)
+
+    def test_rating_distribution_percentages_sum_to_exact_100(self):
+        """Star distribution percentages must sum to exactly 100.0 even on 3-way or 6-way splits."""
+        from analytics.summary import compute_summary
+
+        res_3 = compute_summary([{"review_score": "5"}, {"review_score": "4"}, {"review_score": "3"}])
+        total_3 = round(sum(v["percentage"] for v in res_3["rating_stats"]["distribution"].values()), 1)
+        self.assertEqual(total_3, 100.0)
+
+        res_6 = compute_summary(
+            [{"review_score": s} for s in ("5", "5", "4", "3", "2", "1")]
+        )
+        total_6 = round(sum(v["percentage"] for v in res_6["rating_stats"]["distribution"].values()), 1)
+        self.assertEqual(total_6, 100.0)
+
+    def test_product_summary_none_and_singular_labels(self):
+        """None total_ratings/total_reviews must not render 'None Ratings' and singular '1 Rating' is preserved."""
+        from analytics.summary import compute_summary
+
+        res_none = compute_summary(
+            [{"review_score": "5"}],
+            summary_data={"review_title": None, "avg_rating": None, "total_ratings": None, "total_reviews": None},
+        )
+        prod_none = res_none["product_summary"]
+        self.assertEqual(prod_none["total_ratings"], "")
+        self.assertEqual(prod_none["total_reviews"], "")
+
+        res_sing = compute_summary(
+            [{"review_score": "5"}],
+            summary_data={"total_ratings": "1 Rating", "total_reviews": "1 Review"},
+        )
+        self.assertEqual(res_sing["product_summary"]["total_ratings"], "1 Rating")
+        self.assertEqual(res_sing["product_summary"]["total_reviews"], "1 Review")
+
+    def test_parse_date_natural_relative_leap_year_and_future_rejection(self):
+        """_parse_date must handle yesterday/a month ago, leap years, and reject future/malformed dates."""
+        from datetime import datetime, timedelta
+        from analytics.summary import _parse_date, _subtract_months
+
+        now = datetime.now()
+        self.assertIsNotNone(_parse_date("today"))
+        self.assertIsNotNone(_parse_date("just now"))
+        yesterday = _parse_date("yesterday")
+        self.assertIsNotNone(yesterday)
+        self.assertAlmostEqual((now - yesterday).total_seconds(), 86400, delta=10)
+
+        self.assertIsNotNone(_parse_date("a month ago"))
+        self.assertIsNotNone(_parse_date("an hour ago"))
+        self.assertIsNotNone(_parse_date("a year ago"))
+        self.assertIsNotNone(_parse_date("1 day ago"))
+        self.assertIsNotNone(_parse_date("2 mos ago"))
+        self.assertIsNotNone(_parse_date("Jan 15, 2024"))
+        self.assertIsNotNone(_parse_date("15 Sept, 2024"))
+
+        # Leap year handling
+        self.assertEqual(_parse_date("29 Feb, 2024"), datetime(2024, 2, 29))
+        self.assertEqual(_parse_date("2024-02-29"), datetime(2024, 2, 29))
+        self.assertIsNone(_parse_date("29 Feb, 2023"))
+        self.assertIsNone(_parse_date("2023-02-29"))
+        self.assertEqual(_subtract_months(datetime(2024, 2, 29), 12), datetime(2023, 2, 28))
+        self.assertEqual(_subtract_months(datetime(2024, 3, 31), 1), datetime(2024, 2, 29))
+
+        # Future dates and malformed suffixes must return None
+        future_iso = (now + timedelta(days=5)).strftime("%Y-%m-%d")
+        self.assertIsNone(_parse_date(future_iso))
+        self.assertIsNone(_parse_date("Dec, 2099"))
+        self.assertIsNone(_parse_date("2024-01-159"))
+        self.assertIsNone(_parse_date("15 Jan, 2024xyz"))
+        self.assertIsNone(_parse_date(True))
+        self.assertIsNone(_parse_date("999999 years ago"))
+
+    def test_geo_analysis_multi_segment_trailing_country_and_empty_commas(self):
+        """3+ comma segments like 'Neighborhood, City, State' must map to City and State, not Neighborhood/City."""
+        from analytics.summary import compute_geo_analysis
+
+        reviews = [
+            {"review_score": "4.7", "reviewer_location": "Koramangala, Bengaluru, Karnataka"},
+            {"review_score": "4.3", "reviewer_location": "Whitefield, Bengaluru, karnataka, India"},
+            {"review_score": "5", "reviewer_location": "Phase 1, Hinjewadi, Pune, Maharashtra"},
+            {"review_score": "3", "reviewer_location": ", , ,"},
+        ]
+        geo = compute_geo_analysis(reviews)
+        self.assertEqual(geo["reviews_with_location"], 3)
+        states = {s["state"]: s for s in geo["by_state"]}
+        cities = {c["city"]: c for c in geo["top_cities"]}
+
+        self.assertIn("Karnataka", states)
+        self.assertNotIn("Bengaluru", states)
+        self.assertNotIn("India", states)
+        self.assertEqual(states["Karnataka"]["review_count"], 2)
+        self.assertEqual(states["Karnataka"]["avg_rating"], 4.5)
+        self.assertIn("Maharashtra", states)
+        self.assertIn("Bengaluru", cities)
+        self.assertIn("Pune", cities)
+        self.assertNotIn("Koramangala", cities)
+
+
+class TestTopicsHardening(unittest.TestCase):
+    """Targeted regression tests for TF-IDF, regex boundaries, stopwords, and negated n-grams in topics.py."""
+
+    def test_topics_safe_int_rejects_booleans_and_inf(self):
+        from analytics.topics import _safe_int
+
+        self.assertEqual(_safe_int(True), 0)
+        self.assertEqual(_safe_int(False), 0)
+        self.assertEqual(_safe_int("inf"), 0)
+        self.assertEqual(_safe_int("nan"), 0)
+
+    def test_count_ngram_occurrences_special_regex_chars_and_empty(self):
+        """_count_ngram_occurrences must match non-word boundary tokens like 'c++' / '.net' and return 0 on ''."""
+        from analytics.topics import _count_ngram_occurrences
+
+        texts = ["supports c++ and .net apps", "fast c++ engine"]
+        self.assertEqual(_count_ngram_occurrences(texts, "c++"), 2)
+        self.assertEqual(_count_ngram_occurrences(texts, ".net"), 1)
+        self.assertEqual(_count_ngram_occurrences(texts, ""), 0)
+        self.assertEqual(_count_ngram_occurrences(texts, "   "), 0)
+
+    def test_tfidf_two_document_corpus_and_hyphenated_topic_matching(self):
+        """2-review corpora must not fail on max_df<min_df, and hyphenated 'top-notch' must match 'top notch'."""
+        from analytics.topics import extract_keywords_tfidf, extract_topics_with_sentiment
+
+        reviews = [
+            {"review_score": "5", "review_content": "Top-notch camera quality and battery life"},
+            {"review_score": "5", "review_content": "Camera is top-notch with long battery life"},
+        ]
+        kws = extract_keywords_tfidf(reviews, top_n=10)
+        kw_terms = [k["keyword"] for k in kws]
+        self.assertIn("battery life", kw_terms)
+
+        topics = extract_topics_with_sentiment(reviews, top_n=10)
+        topic_names = [t["topic"] for t in topics]
+        self.assertIn("top notch", topic_names)
+        self.assertEqual(extract_keywords_tfidf(reviews, top_n=0), [])
+        self.assertEqual(extract_topics_with_sentiment(reviews, top_n=-1), [])
+
+    def test_contracted_negation_and_below_average_and_negated_defects_in_ngrams(self):
+        """
+        - 'camera isn't good' must NOT produce positive 'camera good'.
+        - 'below average' must be recognized as critical, not stripped by 'below' stopword.
+        - 'zero lag' / 'no lag' praise must NOT be misclassified as negative complaints.
+        """
+        from analytics.topics import extract_ngrams
+
+        reviews_contracted = [
+            {"review_score": "4", "review_content": "Display is bright, camera isn't good"},
+            {"review_score": "5", "review_content": "Design has premium look, camera isn't good"},
+        ]
+        pos_c = [x["ngram"] for x in extract_ngrams(reviews_contracted, n=2, top_k=10, filter_sentiment="positive")]
+        neg_c = [x["ngram"] for x in extract_ngrams(reviews_contracted, n=2, top_k=10, filter_sentiment="negative")]
+        self.assertNotIn("camera good", pos_c)
+        self.assertIn("premium look", pos_c)
+        self.assertIn("not good", neg_c)
+
+        reviews_below_avg = [
+            {"review_score": "4", "review_content": "Battery is solid, camera is below average"},
+            {"review_score": "4", "review_content": "Sound quality is below average"},
+        ]
+        pos_b = [x["ngram"] for x in extract_ngrams(reviews_below_avg, n=2, top_k=10, filter_sentiment="positive")]
+        neg_b = [x["ngram"] for x in extract_ngrams(reviews_below_avg, n=2, top_k=10, filter_sentiment="negative")]
+        self.assertNotIn("below average", pos_b)
+        self.assertNotIn("camera average", pos_b)
+        self.assertIn("below average", neg_b)
+
+        reviews_no_lag = [
+            {"review_score": "5", "review_content": "Smooth gaming with zero lag during multitasking"},
+            {"review_score": "5", "review_content": "No lag and without heating at all"},
+        ]
+        neg_nl = [x["ngram"] for x in extract_ngrams(reviews_no_lag, n=2, top_k=10, filter_sentiment="negative")]
+        self.assertNotIn("zero lag", neg_nl)
+        self.assertNotIn("no lag", neg_nl)
+        self.assertNotIn("lag multitasking", neg_nl)
+        self.assertNotIn("without heating", neg_nl)
+
+        # Invalid n / top_k bounds
+        self.assertEqual(extract_ngrams(reviews_no_lag, n=0, top_k=5), [])
+        self.assertEqual(extract_ngrams(reviews_no_lag, n=2, top_k=0), [])
+
+
+class TestExportHardening(unittest.TestCase):
+    """Targeted regression tests for CSV/Excel formula injection edge cases and report consistency."""
+
+    def test_sanitize_leading_whitespace_newlines_and_nested_values(self):
+        """Leading spaces/newlines/null-bytes before = + - @ and nested containers must be sanitised."""
+        from analytics.export import sanitize_review_row, sanitize_spreadsheet_cell
+
+        for payload in (
+            " =CMD|' /C calc'!A0",
+            "\n=CMD()",
+            "\r\n+SUM(1,2)",
+            "   -1+1",
+            "\u00a0@SUM(A1:A2)",
+            "\x00=1+1",
+            "\x01=CMD()",
+            "\x1f-1+1",
+            "\x7f+SUM(1,2)",
+            " \x02\t@SUM(A1)",
+            "\ufeff=1+1",
+        ):
+            sanitized = sanitize_spreadsheet_cell(payload)
+            self.assertTrue(sanitized.startswith("'"), msg=f"Expected quote prefix for {payload!r}")
+
+        # Normal multi-line text, numbers, booleans, and None remain intact
+        self.assertEqual(sanitize_spreadsheet_cell("Good phone\nWorks well"), "Good phone\nWorks well")
+        self.assertEqual(sanitize_spreadsheet_cell(-0.75), -0.75)
+        self.assertIs(sanitize_spreadsheet_cell(True), True)
+        self.assertIsNone(sanitize_spreadsheet_cell(None))
+
+        # Nested values sanitised without mutating caller input
+        raw_row = {"meta": {"formula": " =HYPERLINK(\"http://evil\")"}, "tags": ["\n+CMD()"]}
+        clean_row = sanitize_review_row(raw_row)
+        self.assertTrue(clean_row["meta"]["formula"].startswith("'"))
+        self.assertTrue(clean_row["tags"][0].startswith("'"))
+        self.assertEqual(raw_row["meta"]["formula"], " =HYPERLINK(\"http://evil\")")
+        self.assertEqual(raw_row["tags"][0], "\n+CMD()")
+
+    def test_reviews_to_csv_empty_dicts_none_and_header_injection(self):
+        """reviews_to_csv must handle None, [None], [{}] with standard header, and neutralise header formulas."""
+        import csv
+        from io import StringIO
+        from analytics.export import STANDARD_REVIEW_FIELDS, reviews_to_csv
+
+        self.assertIn(",".join(STANDARD_REVIEW_FIELDS), reviews_to_csv(None))
+        self.assertIn(",".join(STANDARD_REVIEW_FIELDS), reviews_to_csv([None]))
+
+        csv_empty_dict = reviews_to_csv([{}])
+        reader = csv.DictReader(StringIO(csv_empty_dict))
+        self.assertEqual(reader.fieldnames, STANDARD_REVIEW_FIELDS)
+        self.assertEqual(len(list(reader)), 1)
+
+        csv_bad_header = reviews_to_csv([{"=CMD()": "safe_val", "\x01+CMD()": "v2"}])
+        first_line = csv_bad_header.splitlines()[0]
+        self.assertTrue(first_line.startswith("'=CMD(),'\x01+CMD()"))
+
+    def test_generate_report_none_content_uncapped_mismatches_and_immutability(self):
+        """
+        generate_report must:
+        1. Not crash when a mismatched review has review_content=None.
+        2. Keep len(report['score_text_mismatches']) == report['sentiment']['mismatch_count'] even when >10.
+        3. Return a complete schema on empty input and never mutate input reviews.
+        """
+        from analytics.export import generate_report
+
+        many_mismatches = [
+            {
+                "review_id": f"mm{i}",
+                "review_score": "5",
+                "review_title": "Terrible waste of money",
+                "review_content": None if i == 0 else "Horrible defective garbage phone",
+            }
+            for i in range(15)
+        ]
+        snapshot = [dict(r) for r in many_mismatches]
+
+        report = generate_report(many_mismatches)
+        self.assertEqual(report["sentiment"]["mismatch_count"], 15)
+        self.assertEqual(len(report["score_text_mismatches"]), 15)
+        self.assertTrue(any(m["review_content"] == "" for m in report["score_text_mismatches"]))
+        scores_abs = [abs(m["sentiment_score"]) for m in report["score_text_mismatches"]]
+        self.assertEqual(scores_abs, sorted(scores_abs, reverse=True))
+        self.assertEqual(many_mismatches, snapshot)
+
+        # include_sentiment=False must not alias input list/dicts
+        report_no_sent = generate_report(many_mismatches, include_sentiment=False, include_topics=False)
+        report_no_sent["reviews"][0]["review_title"] = "MUTATED"
+        self.assertEqual(many_mismatches[0]["review_title"], "Terrible waste of money")
+
+        # Empty report schema consistency
+        empty_report = generate_report([])
+        for key in ("summary", "sentiment", "score_text_mismatches", "topics", "positive_ngrams", "negative_ngrams", "geographic", "reviews"):
+            self.assertIn(key, empty_report)
+        self.assertEqual(empty_report["score_text_mismatches"], [])
 
 
 if __name__ == "__main__":

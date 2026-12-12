@@ -18,6 +18,9 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 VENV_DIR = ROOT_DIR / ".venv"
 REQUIREMENTS_FILE = ROOT_DIR / "requirements.txt"
 STAMP_FILE = VENV_DIR / ".requirements.hash"
@@ -34,8 +37,8 @@ def get_venv_python() -> Path:
 
 def is_running_in_project_venv() -> bool:
     """Check if the currently running Python is the project's .venv Python."""
-    current_prefix = Path(sys.prefix).resolve()
-    target_prefix = VENV_DIR.resolve()
+    current_prefix = os.path.normcase(str(Path(sys.prefix).resolve()))
+    target_prefix = os.path.normcase(str(VENV_DIR.resolve()))
     return current_prefix == target_prefix
 
 
@@ -66,13 +69,16 @@ def ensure_virtualenv():
         print("[+] Virtual environment created successfully.")
 
     # 2. Check and install dependencies if requirements.txt changed or uninstalled
+    if not REQUIREMENTS_FILE.is_file():
+        return
+
     req_hash = get_file_hash(REQUIREMENTS_FILE)
-    stamp_hash = STAMP_FILE.read_text().strip() if STAMP_FILE.exists() else ""
+    stamp_hash = STAMP_FILE.read_text(encoding="utf-8").strip() if STAMP_FILE.exists() else ""
 
     if req_hash != stamp_hash or not stamp_hash:
         print("[*] Installing / updating dependencies from requirements.txt...")
-        # Upgrade pip first silently, then install requirements
-        subprocess.check_call(
+        # Best-effort pip upgrade first (do not fail offline/cached installs), then install requirements
+        subprocess.call(
             [str(venv_python), "-m", "pip", "install", "--upgrade", "pip"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -86,7 +92,7 @@ def ensure_virtualenv():
             str(REQUIREMENTS_FILE),
         ])
         if req_hash:
-            STAMP_FILE.write_text(req_hash)
+            STAMP_FILE.write_text(req_hash, encoding="utf-8")
         print("[+] Dependencies are up to date.")
 
 
@@ -96,22 +102,73 @@ def run_in_venv():
     venv_python = get_venv_python()
     args = [str(venv_python), str(Path(__file__).resolve())] + sys.argv[1:]
 
-    # On POSIX, replace current process; on Windows, use subprocess.call
+    # On POSIX, replace current process; on Windows, wait cleanly on child
     if os.name != "nt":
         os.execv(str(venv_python), args)
     else:
-        sys.exit(subprocess.call(args))
+        proc = subprocess.Popen(args)
+        try:
+            sys.exit(proc.wait())
+        except KeyboardInterrupt:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+            sys.exit(130)
+
+
+def _parse_port_env(default: int = 5000) -> int:
+    """Parse PORT environment variable safely within valid TCP range 1..65535."""
+    raw = os.environ.get("PORT")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        port = int(str(raw).strip())
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return default
+
+
+def _get_gunicorn_timeout() -> int:
+    """Compute Gunicorn worker timeout as SCRAPER_TIMEOUT_LONG + 30."""
+    raw = os.environ.get("SCRAPER_TIMEOUT_LONG", "900")
+    try:
+        timeout_long = max(1, int(str(raw).strip()))
+    except ValueError:
+        timeout_long = 900
+    return timeout_long + 30
+
+
+def build_gunicorn_command(host: str, port: int) -> list[str]:
+    """Build the Gunicorn command using sys.executable -m gunicorn (safe for paths with spaces)."""
+    return [
+        sys.executable,
+        "-m",
+        "gunicorn",
+        "-b",
+        f"{host}:{port}",
+        "--worker-class",
+        "gthread",
+        "--threads",
+        "4",
+        "--timeout",
+        str(_get_gunicorn_timeout()),
+        "app:app",
+    ]
 
 
 def run_server():
     """Run the API server using gunicorn on POSIX or waitress/flask on Windows."""
-    port = int(os.environ.get("PORT", 5000))
-    host = os.environ.get("HOST", "0.0.0.0")
+    port = _parse_port_env(5000)
+    host = os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0"
+    project_dir = str(ROOT_DIR)
 
     print(f"\n[+] Starting Flipkart Review API on http://{host}:{port}")
 
     debug_mode = (
-        os.environ.get("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
+        os.environ.get("FLASK_DEBUG", "False").strip().lower() in ("true", "1", "t", "yes")
         or "--debug" in sys.argv
     )
 
@@ -135,13 +192,13 @@ def run_server():
     else:  # Linux / macOS
         try:
             import gunicorn  # noqa: F401
-            cmd = ["gunicorn", "-b", f"{host}:{port}", "app:app"]
-            print(f"[+] Production WSGI server (gunicorn) running: {' '.join(cmd)}")
-            subprocess.run(cmd)
+            cmd = build_gunicorn_command(host, port)
+            print(f"[+] Production WSGI server (gunicorn) running: {' '.join(cmd)}", flush=True)
+            os.chdir(project_dir)
+            os.execvp(cmd[0], cmd)
         except ImportError:
             from app import app
 
-            debug_mode = os.environ.get("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
             app.run(host=host, port=port, debug=debug_mode)
 
 
@@ -149,14 +206,16 @@ def run_crawl(args):
     """Run Scrapy crawler with passed arguments."""
     cmd = [sys.executable, "-m", "scrapy", "crawl"] + args
     print(f"[+] Running Scrapy crawl: {' '.join(cmd)}")
-    sys.exit(subprocess.call(cmd))
+    result = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(__file__)))
+    sys.exit(result.returncode)
 
 
 def run_tests():
     """Run unit tests."""
     print("[+] Running test suite...")
     cmd = [sys.executable, "-m", "unittest", "discover", "tests"]
-    sys.exit(subprocess.call(cmd))
+    result = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(__file__)))
+    sys.exit(result.returncode)
 
 
 def main():
@@ -172,6 +231,7 @@ def main():
     elif sys.argv[1] == "test":
         run_tests()
     elif sys.argv[1] in ("setup", "install"):
+        ensure_virtualenv()
         print("[+] Environment and dependencies are verified and ready.")
         sys.exit(0)
     elif sys.argv[1] in ("-h", "--help", "help"):
@@ -180,7 +240,7 @@ def main():
     else:
         # Default fallback: run custom scrapy or python arguments
         cmd = [sys.executable] + sys.argv[1:]
-        sys.exit(subprocess.call(cmd))
+        sys.exit(subprocess.call(cmd, cwd=str(ROOT_DIR)))
 
 
 if __name__ == "__main__":

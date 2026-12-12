@@ -6,8 +6,13 @@ services:
     image: flipkart-review-api:latest
     container_name: flipkart-review-api
     ports:
-      - "5000:5000"
+      - "${PORT:-5000}:${PORT:-5000}"
     environment:
-      - PORT=5000
-      - FLASK_DEBUG=false
+      - PORT=${PORT:-5000}
+      - HOST=${HOST:-0.0.0.0}
+      - FLASK_DEBUG=${FLASK_DEBUG:-false}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - SCRAPER_TIMEOUT_SHORT=${SCRAPER_TIMEOUT_SHORT:-60}
+      - SCRAPER_TIMEOUT_LONG=${SCRAPER_TIMEOUT_LONG:-900}
+      - MAX_CONCURRENT_SCRAPES=${MAX_CONCURRENT_SCRAPES:-2}
     restart: unless-stopped

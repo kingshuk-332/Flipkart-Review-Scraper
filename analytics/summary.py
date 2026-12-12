@@ -8,11 +8,12 @@ distribution analysis, and reviewer demographics.
 Formulas and interpretations are documented inline.
 """
 
+import calendar
 import math
 import re
 import statistics
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 
 def _safe_int(val):
@@ -21,22 +22,84 @@ def _safe_int(val):
 
     Handles comma-formatted numbers like "1,234" common in scraped data.
     Also handles string floats like "5.0".
-    Returns 0 (not None) so callers get a neutral zero rather than crashing.
-    Missing values are treated as 0 ONLY for vote counts; callers should
-    separately handle missing ratings by filtering zero values.
+    Rejects booleans, None, and non-finite values (NaN/Inf).
     """
+    if val is None or isinstance(val, bool):
+        return 0
     try:
-        return int(float(str(val).replace(",", "").strip()))
-    except (ValueError, TypeError):
+        f = float(str(val).replace(",", "").strip())
+        if not math.isfinite(f):
+            return 0
+        return int(f)
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 
 def _safe_float(val):
     """Safely convert a value to float, returning 0.0 on failure."""
+    if val is None or isinstance(val, bool):
+        return 0.0
     try:
-        return float(str(val).replace(",", "").strip())
+        f = float(str(val).replace(",", "").strip())
+        return f if math.isfinite(f) else 0.0
     except (ValueError, TypeError):
         return 0.0
+
+
+def _parse_score(val):
+    """
+    Parse a review star score in [1.0, 5.0] without truncating floats.
+
+    Returns int for whole numbers (e.g. "5", "4.0" -> 4), float for fractional
+    scores in [1.0, 5.0] (e.g. "4.7" -> 4.7), or None if invalid/out-of-range.
+    """
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        f = float(s)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(f) or f < 1.0 or f > 5.0:
+        return None
+    return int(f) if f.is_integer() else f
+
+
+def _round_percentages_to_100(counts_map):
+    """Round bucket counts to 1-decimal percentages summing to 100.0 via Largest Remainder."""
+    total = sum(counts_map.values())
+    if total <= 0:
+        return {k: 0.0 for k in counts_map}
+
+    tenths = {}
+    remainders = []
+    for idx, (key, count) in enumerate(counts_map.items()):
+        exact = (count / total) * 1000.0
+        floored = math.floor(exact)
+        tenths[key] = floored
+        remainders.append((exact - floored, count, -idx, key))
+
+    missing = 1000 - sum(tenths.values())
+    remainders.sort(reverse=True)
+    for i in range(max(0, missing)):
+        tenths[remainders[i][3]] += 1
+
+    return {k: round(v / 10.0, 1) for k, v in tenths.items()}
+
+
+def _subtract_months(dt, months):
+    """Subtract calendar months from a datetime, clamping day for short months and leap years."""
+    total_months = (dt.year * 12 + (dt.month - 1)) - months
+    if total_months < 0:
+        return None
+    target_year, month_idx = divmod(total_months, 12)
+    if target_year < 1:
+        return None
+    target_month = month_idx + 1
+    max_day = calendar.monthrange(target_year, target_month)[1]
+    return dt.replace(year=target_year, month=target_month, day=min(dt.day, max_day))
 
 
 def _parse_date(date_str):
@@ -44,82 +107,117 @@ def _parse_date(date_str):
     Parse Flipkart review dates into approximate datetime objects.
 
     Handles multiple formats:
-    1. Relative: "5 months ago", "3 days ago"
-    2. Absolute month-year: "Jan, 2024", "October 2023"
-    3. ISO: "2024-01-15"
-    4. Flipkart short: "15 Jan, 2024"
+    1. Natural/relative: "today", "yesterday", "a month ago", "5 months ago", "3 days ago"
+    2. Absolute day-month-year / month-day-year: "15 Jan, 2024", "Jan 15, 2024"
+    3. Absolute month-year: "Jan, 2024", "October 2023"
+    4. ISO: "2024-01-15"
+
+    Future dates (> now) and invalid calendar/leap-year dates return None.
 
     Returns:
         datetime or None if parsing fails.
     """
-    if not date_str:
+    now = datetime.now()
+    if isinstance(date_str, datetime):
+        return date_str if date_str <= now else None
+    if isinstance(date_str, date):
+        dt = datetime(date_str.year, date_str.month, date_str.day)
+        return dt if dt <= now else None
+    if not date_str or not isinstance(date_str, str):
         return None
-    date_str = str(date_str).strip()
 
-    # 1. Relative dates: "N unit(s) ago"
+    cleaned = re.sub(r"\s+", " ", date_str.strip())
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+    if lower in ("today", "just now", "now"):
+        return now
+    if lower == "yesterday":
+        return now - timedelta(days=1)
+
+    # 1. Relative dates: "N unit(s) ago" or "a/an unit ago"
     rel_match = re.match(
-        r"(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago",
-        date_str,
-        re.IGNORECASE,
+        r"^(\d+|a|an)\s+(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?\s+ago$",
+        lower,
     )
     if rel_match:
-        amount = int(rel_match.group(1))
-        unit = rel_match.group(2).lower()
-        now = datetime.now()
-        if unit == "second":
-            return now - timedelta(seconds=amount)
-        elif unit == "minute":
-            return now - timedelta(minutes=amount)
-        elif unit == "hour":
-            return now - timedelta(hours=amount)
-        elif unit == "day":
-            return now - timedelta(days=amount)
-        elif unit == "week":
-            return now - timedelta(weeks=amount)
-        elif unit == "month":
-            return now - timedelta(days=amount * 30)
-        elif unit == "year":
-            return now - timedelta(days=amount * 365)
+        raw_amount = rel_match.group(1)
+        amount = 1 if raw_amount in ("a", "an") else int(raw_amount)
+        unit = rel_match.group(2)
+        try:
+            if unit in ("second", "sec"):
+                return now - timedelta(seconds=amount)
+            elif unit in ("minute", "min"):
+                return now - timedelta(minutes=amount)
+            elif unit in ("hour", "hr"):
+                return now - timedelta(hours=amount)
+            elif unit == "day":
+                return now - timedelta(days=amount)
+            elif unit in ("week", "wk"):
+                return now - timedelta(weeks=amount)
+            elif unit in ("month", "mo"):
+                return _subtract_months(now, amount)
+            elif unit in ("year", "yr"):
+                return _subtract_months(now, amount * 12)
+        except (ValueError, OverflowError):
+            return None
 
-    # 2. "15 Jan, 2024" or "15 January 2024"
+    def _norm_month(token):
+        return "Sep" if token.lower() == "sept" else token
+
+    # 2a. "15 Jan, 2024" or "15 January 2024"
     full_match = re.match(
-        r"(\d{1,2})\s+([A-Za-z]+)[,\s]+(\d{4})",
-        date_str,
+        r"^(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})$",
+        cleaned,
     )
     if full_match:
+        day_part, mon_part, year_part = full_match.group(1), _norm_month(full_match.group(2)), full_match.group(3)
         for fmt in ("%d %b %Y", "%d %B %Y"):
             try:
-                return datetime.strptime(
-                    f"{full_match.group(1)} {full_match.group(2)} {full_match.group(3)}",
-                    fmt,
-                )
+                dt = datetime.strptime(f"{day_part} {mon_part} {year_part}", fmt)
+                return dt if dt <= now else None
+            except ValueError:
+                continue
+
+    # 2b. "Jan 15, 2024" or "January 15, 2024"
+    mdy_match = re.match(
+        r"^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})$",
+        cleaned,
+    )
+    if mdy_match:
+        mon_part, day_part, year_part = _norm_month(mdy_match.group(1)), mdy_match.group(2), mdy_match.group(3)
+        for fmt in ("%b %d %Y", "%B %d %Y"):
+            try:
+                dt = datetime.strptime(f"{mon_part} {day_part} {year_part}", fmt)
+                return dt if dt <= now else None
             except ValueError:
                 continue
 
     # 3. "Jan, 2024" or "January 2024"
     month_year_match = re.match(
-        r"([A-Za-z]+)[,\s]+(\d{4})$",
-        date_str,
+        r"^([A-Za-z]+),?\s+(\d{4})$",
+        cleaned,
     )
     if month_year_match:
+        mon_part, year_part = _norm_month(month_year_match.group(1)), month_year_match.group(2)
         for fmt in ("%b %Y", "%B %Y"):
             try:
-                return datetime.strptime(
-                    f"{month_year_match.group(1)} {month_year_match.group(2)}",
-                    fmt,
-                )
+                dt = datetime.strptime(f"{mon_part} {year_part}", fmt)
+                return dt if dt <= now else None
             except ValueError:
                 continue
 
-    # 4. ISO format "2024-01-15"
-    iso_match = re.match(r"(\d{4})-(\d{2})-(\d{2})", date_str)
+    # 4. ISO format "2024-01-15" (or ISO timestamp prefix "2024-01-15T...")
+    iso_match = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])", cleaned)
     if iso_match:
         try:
-            return datetime(
+            dt = datetime(
                 int(iso_match.group(1)),
                 int(iso_match.group(2)),
                 int(iso_match.group(3)),
             )
+            return dt if dt <= now else None
         except ValueError:
             pass
 
@@ -148,41 +246,54 @@ def compute_summary(reviews, summary_data=None):
         helpfulness     = upvotes / (upvotes + downvotes) per review, averaged
         certified_pct   = certified_buyers / total_reviews * 100
     """
+    reviews = [r for r in (reviews or []) if isinstance(r, dict)]
     if not reviews:
         return {"total_reviews": 0, "message": "No reviews to analyze"}
 
-    # --- Valid scores only (1–5 range) ---
+    # --- Valid scores only (1.0–5.0 range, no float truncation) ---
     # BUG FIX A2: Use 'total_reviews' key (not 'error') for empty case.
-    # BUG FIX: Exclude 0/invalid scores from rating calculations to avoid
-    # treating missing ratings as 0 (which would skew averages downward).
-    raw_scores = [_safe_int(r.get("review_score", 0)) for r in reviews]
-    scores = [s for s in raw_scores if 1 <= s <= 5]
+    # BUG FIX: Exclude 0/invalid/out-of-range scores from rating calculations
+    # while preserving exact float scores (e.g. "4.7") without truncating to 4.
+    parsed_scores = [_parse_score(r.get("review_score")) for r in reviews]
+    scores = [s for s in parsed_scores if s is not None]
+    star_buckets = [int(math.floor(s + 0.5)) for s in scores]
 
-    upvotes = [_safe_int(r.get("upvote", 0)) for r in reviews]
-    downvotes = [_safe_int(r.get("downvote", 0)) for r in reviews]
+    upvotes = [max(0, _safe_int(r.get("upvote", 0))) for r in reviews]
+    downvotes = [max(0, _safe_int(r.get("downvote", 0))) for r in reviews]
 
     # --- Basic Rating Stats ---
     avg_rating = round(statistics.mean(scores), 2) if scores else None
-    median_rating = statistics.median(scores) if scores else None
+    median_rating = round(statistics.median(scores), 2) if scores else None
     rating_std_dev = round(statistics.stdev(scores), 2) if len(scores) > 1 else 0.0
 
-    # Rating distribution from sampled reviews
-    # Formula: count of each star / total scored reviews * 100
-    rating_dist = Counter(scores)
+    # Rating distribution from sampled reviews (percentages guaranteed to sum to 100.0)
+    rating_dist = Counter(star_buckets)
     total_scored = len(scores)
+    star_counts = {star: rating_dist.get(star, 0) for star in range(5, 0, -1)}
+    star_pcts = _round_percentages_to_100(star_counts) if total_scored else {star: 0.0 for star in range(5, 0, -1)}
     rating_distribution = {}
     for star in range(5, 0, -1):
-        count = rating_dist.get(star, 0)
-        pct = round(count / total_scored * 100, 1) if total_scored else 0.0
-        rating_distribution[f"{star}_star"] = {"count": count, "percentage": pct}
+        rating_distribution[f"{star}_star"] = {
+            "count": star_counts[star],
+            "percentage": star_pcts[star],
+        }
 
     # --- Positive/Negative review percentages ---
     # Positive = 4 or 5 stars; Negative = 1 or 2 stars; Neutral = 3 stars
-    positive_reviews = sum(1 for s in scores if s >= 4)
-    negative_reviews = sum(1 for s in scores if s <= 2)
-    neutral_reviews = sum(1 for s in scores if s == 3)
-    positive_pct = round(positive_reviews / total_scored * 100, 1) if total_scored else 0.0
-    negative_pct = round(negative_reviews / total_scored * 100, 1) if total_scored else 0.0
+    positive_reviews = sum(1 for b in star_buckets if b >= 4)
+    negative_reviews = sum(1 for b in star_buckets if b <= 2)
+    neutral_reviews = sum(1 for b in star_buckets if b == 3)
+    polarity_pcts = (
+        _round_percentages_to_100({
+            "pos": positive_reviews,
+            "neg": negative_reviews,
+            "neu": neutral_reviews,
+        })
+        if total_scored
+        else {"pos": 0.0, "neg": 0.0, "neu": 0.0}
+    )
+    positive_pct = polarity_pcts["pos"]
+    negative_pct = polarity_pcts["neg"]
 
     # --- Controversy Score ---
     # Formula: controversy = min(1, (std_dev/2) * (0.5 + extreme_ratio*0.5))
@@ -314,16 +425,18 @@ def compute_summary(reviews, summary_data=None):
         result["review_velocity"] = velocity
 
     # Include scraper summary data if available
-    if summary_data:
-        total_ratings = re.sub(r"[\s&]+$", "", str(summary_data.get("total_ratings", "")).replace("&", "")).strip()
-        total_reviews = re.sub(r"^[\s&]+", "", str(summary_data.get("total_reviews", "")).replace("&", "")).strip()
-        if total_ratings and not total_ratings.lower().endswith("ratings"):
+    if isinstance(summary_data, dict) and summary_data:
+        raw_tr = summary_data.get("total_ratings")
+        raw_tv = summary_data.get("total_reviews")
+        total_ratings = re.sub(r"\s+", " ", str(raw_tr if raw_tr is not None else "").replace("&", "")).strip()
+        total_reviews = re.sub(r"\s+", " ", str(raw_tv if raw_tv is not None else "").replace("&", "")).strip()
+        if total_ratings and not total_ratings.lower().endswith(("rating", "ratings")):
             total_ratings = f"{total_ratings} Ratings"
-        if total_reviews and not total_reviews.lower().endswith("reviews"):
+        if total_reviews and not total_reviews.lower().endswith(("review", "reviews")):
             total_reviews = f"{total_reviews} Reviews"
         result["product_summary"] = {
-            "title": summary_data.get("review_title", ""),
-            "avg_rating_flipkart": summary_data.get("avg_rating", ""),
+            "title": str(summary_data.get("review_title") or ""),
+            "avg_rating_flipkart": str(summary_data.get("avg_rating") if summary_data.get("avg_rating") is not None else ""),
             "total_ratings": total_ratings,
             "total_reviews": total_reviews,
             "star_distribution_flipkart": {
@@ -353,65 +466,73 @@ def compute_geo_analysis(reviews):
         explicitly provided by reviewers are included. No location data
         is inferred or fabricated.
     """
+    reviews = [r for r in (reviews or []) if isinstance(r, dict)]
     state_data = {}
     city_data = {}
     reviews_with_location = 0
 
     for review in reviews:
-        loc = (review.get("reviewer_location") or "").strip().strip(",").strip()
-        if not loc:
+        raw_loc = review.get("reviewer_location")
+        if not isinstance(raw_loc, str):
+            continue
+
+        parts = [re.sub(r"\s+", " ", p).strip() for p in raw_loc.split(",") if p.strip()]
+        if not parts:
             continue
         reviews_with_location += 1
 
-        # BUG FIX B7: Locations from spider may have leading ", " prefix.
-        # Strip that before splitting.
-        loc = loc.lstrip(", ").strip()
-        if not loc:
-            continue
+        # Strip optional trailing country segment (e.g. "Bengaluru, Karnataka, India")
+        if len(parts) >= 2 and parts[-1].casefold() in ("india", "bharat"):
+            parts = parts[:-1]
 
-        parts = [p.strip() for p in loc.split(",") if p.strip()]
-        city = parts[0] if len(parts) >= 1 else ""
-        state = parts[1] if len(parts) >= 2 else (parts[0] if len(parts) == 1 else "")
+        # Handle 1, 2, or 3+ comma segments (e.g. "Neighborhood, City, State")
+        state = parts[-1] if len(parts) >= 1 else ""
+        city = parts[-2] if len(parts) >= 2 else ""
 
-        score = _safe_int(review.get("review_score", 0))
-        valid_score = score if 1 <= score <= 5 else None
+        valid_score = _parse_score(review.get("review_score"))
 
         if state:
-            if state not in state_data:
-                state_data[state] = {"scores": [], "count": 0}
-            state_data[state]["count"] += 1
+            state_key = state.casefold()
+            if state_key not in state_data:
+                state_data[state_key] = {"name": state, "scores": [], "count": 0}
+            elif state_data[state_key]["name"].islower() and not state.islower():
+                state_data[state_key]["name"] = state
+            state_data[state_key]["count"] += 1
             if valid_score is not None:
-                state_data[state]["scores"].append(valid_score)
+                state_data[state_key]["scores"].append(valid_score)
 
-        if city and city != state:
-            if city not in city_data:
-                city_data[city] = {"scores": [], "count": 0}
-            city_data[city]["count"] += 1
+        if city:
+            city_key = city.casefold()
+            if city_key not in city_data:
+                city_data[city_key] = {"name": city, "scores": [], "count": 0}
+            elif city_data[city_key]["name"].islower() and not city.islower():
+                city_data[city_key]["name"] = city
+            city_data[city_key]["count"] += 1
             if valid_score is not None:
-                city_data[city]["scores"].append(valid_score)
+                city_data[city_key]["scores"].append(valid_score)
 
     # Build sorted results
     by_state = []
-    for state, data in sorted(
-        state_data.items(), key=lambda x: x[1]["count"], reverse=True
+    for _, data in sorted(
+        state_data.items(), key=lambda x: (-x[1]["count"], x[1]["name"])
     ):
         entry = {
-            "state": state,
+            "state": data["name"],
             "review_count": data["count"],
-            "share_of_reviews": round(data["count"] / len(reviews) * 100, 1),
+            "share_of_reviews": round(data["count"] / len(reviews) * 100, 1) if reviews else 0.0,
         }
         if data["scores"]:
             entry["avg_rating"] = round(statistics.mean(data["scores"]), 2)
         by_state.append(entry)
 
     by_city = []
-    for city, data in sorted(
-        city_data.items(), key=lambda x: x[1]["count"], reverse=True
+    for _, data in sorted(
+        city_data.items(), key=lambda x: (-x[1]["count"], x[1]["name"])
     )[:30]:
         entry = {
-            "city": city,
+            "city": data["name"],
             "review_count": data["count"],
-            "share_of_reviews": round(data["count"] / len(reviews) * 100, 1),
+            "share_of_reviews": round(data["count"] / len(reviews) * 100, 1) if reviews else 0.0,
         }
         if data["scores"]:
             entry["avg_rating"] = round(statistics.mean(data["scores"]), 2)

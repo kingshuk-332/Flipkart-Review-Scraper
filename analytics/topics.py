@@ -6,6 +6,8 @@ the most distinctive terms in review text, with optional sentiment
 scoring per topic. No heavy ML models required.
 """
 
+import html
+import math
 import re
 from collections import Counter
 
@@ -90,25 +92,63 @@ def _safe_int(val):
 
     BUG FIX A3: Uses str().replace(",", "") to handle comma-formatted
     numbers like "1,234" that are common in scraped Flipkart data.
-    Also handles string floats like "5.0".
+    Also handles string floats like "5.0", while rejecting booleans and NaN/Inf.
     """
-    try:
-        return int(float(str(val).replace(",", "").strip()))
-    except (ValueError, TypeError):
+    if val is None or isinstance(val, bool):
         return 0
+    try:
+        f = float(str(val).replace(",", "").strip())
+        if not math.isfinite(f):
+            return 0
+        return int(f)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _parse_score(val):
+    """Parse a valid star rating in [1.0, 5.0] without float truncation."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        f = float(s)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(f) or f < 1.0 or f > 5.0:
+        return None
+    return int(f) if f.is_integer() else f
 
 
 def _clean_for_tfidf(text):
     """Preprocess text for TF-IDF extraction."""
+    if text is None or isinstance(text, bool):
+        return ""
+    text = html.unescape(str(text))
     if not text:
         return ""
-    # Remove HTML entities
-    text = re.sub(r"&\w+;", " ", text)
-    # Remove special characters (keep alphanumerics and spaces)
-    text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+    # Remove any unparsed/malformed HTML entities
+    text = re.sub(r"&[a-zA-Z0-9#]+;", " ", text)
+    # Remove special characters (keep alphanumerics and spaces; treat underscores as separators)
+    text = re.sub(r"[^\w\s]|_", " ", text, flags=re.UNICODE)
     # Lowercase and collapse whitespace
     text = text.lower().strip()
     text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _expand_contraction_negations(text):
+    """Expand negated contractions (e.g. isn't -> is not) so negation tokens survive cleaning."""
+    if not text:
+        return ""
+    text = html.unescape(str(text))
+    text = re.sub(r"[\u2018\u2019\u02bc`]", "'", text)
+    text = re.sub(r"\bwon't\b", "will not", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bcan't\b|\bcannot\b", "can not", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bshan't\b", "shall not", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bain't\b", "is not", text, flags=re.IGNORECASE)
+    text = re.sub(r"n't\b", " not", text, flags=re.IGNORECASE)
     return text
 
 
@@ -117,15 +157,16 @@ def _count_ngram_occurrences(texts, ngram):
     BUG FIX A4: Count actual bigram/ngram occurrences rather than summing
     component word frequencies.
 
-    Previous code computed:
-        freq = word_freq["battery"] + word_freq["life"]
-    for the bigram "battery life", which is wrong — it counts each word's
-    frequency separately, not the co-occurrence.
-
-    This function counts how many times the exact ngram appears across all texts.
+    Uses (?<!\\w)...(?!\\w) boundaries instead of \\b...\\b so terms starting or
+    ending with non-word characters (e.g. "c++", ".net") still match accurately.
     """
-    pattern = re.compile(r"\b" + re.escape(ngram) + r"\b")
-    return sum(len(pattern.findall(text)) for text in texts)
+    if not ngram or not isinstance(ngram, str):
+        return 0
+    target = ngram.strip()
+    if not target:
+        return 0
+    pattern = re.compile(r"(?<!\w)" + re.escape(target) + r"(?!\w)")
+    return sum(len(pattern.findall(text)) for text in texts if isinstance(text, str))
 
 
 def extract_keywords_tfidf(reviews, top_n=20, ngram_range=(1, 2)):
@@ -144,21 +185,28 @@ def extract_keywords_tfidf(reviews, top_n=20, ngram_range=(1, 2)):
     Returns:
         list of dicts: [{"keyword": str, "tfidf_score": float, "frequency": int}, ...]
     """
+    if not reviews or not isinstance(top_n, int) or isinstance(top_n, bool) or top_n <= 0:
+        return []
+
+    valid_reviews = [r for r in reviews if isinstance(r, dict)]
     texts = [
         _clean_for_tfidf(str(r.get("review_content") or ""))
-        for r in reviews
+        for r in valid_reviews
     ]
     texts = [t for t in texts if t and len(t.split()) >= 2]
 
-    if not texts:
+    if len(texts) < 2:
         return []
+
+    # For small corpora (2..6 docs), max_df=0.85 conflicts with min_df=2 (e.g. int(0.85*2)=1 < 2)
+    effective_max_df = 1.0 if len(texts) < 7 else 0.85
 
     vectorizer = TfidfVectorizer(
         max_features=500,
         ngram_range=ngram_range,
         stop_words=list(_STOP_WORDS),
         min_df=2,   # Term must appear in at least 2 documents
-        max_df=0.85,  # Ignore terms appearing in > 85% of documents
+        max_df=effective_max_df,
     )
 
     try:
@@ -207,6 +255,9 @@ def extract_topics_with_sentiment(reviews, analyzed_reviews=None, top_n=15):
     Returns:
         list of topic dicts with keyword, mentions, avg_sentiment, and label.
     """
+    if not reviews or not isinstance(top_n, int) or isinstance(top_n, bool) or top_n <= 0:
+        return []
+
     from analytics.sentiment import analyze_single
 
     keywords = extract_keywords_tfidf(reviews, top_n=top_n * 2, ngram_range=(1, 2))
@@ -214,32 +265,51 @@ def extract_topics_with_sentiment(reviews, analyzed_reviews=None, top_n=15):
     if not keywords:
         return []
 
+    source = [
+        r for r in (analyzed_reviews if analyzed_reviews else reviews)
+        if isinstance(r, dict)
+    ]
+    if not source:
+        return []
+
+    # Precompute cleaned text and sentiment score once per review
+    prepared_reviews = []
+    for review in source:
+        cleaned_text = _clean_for_tfidf(
+            f"{review.get('review_content') or ''} {review.get('review_title') or ''}"
+        )
+        raw_sent = review.get("sentiment_score")
+        if raw_sent is not None and not isinstance(raw_sent, bool):
+            try:
+                sent_val = float(raw_sent)
+                if not math.isfinite(sent_val):
+                    sent_val = 0.0
+            except (ValueError, TypeError):
+                sent_val = analyze_single(
+                    review.get("review_content") or "",
+                    review.get("review_title") or "",
+                )["compound"]
+        else:
+            sent_val = analyze_single(
+                review.get("review_content") or "",
+                review.get("review_title") or "",
+            )["compound"]
+        prepared_reviews.append((cleaned_text, sent_val))
+
     # For each keyword, find reviews mentioning it and compute topic sentiment
     # Topic sentiment uses ONLY reviews mentioning that topic.
     topics = []
     for kw_entry in keywords:
         keyword = kw_entry["keyword"]
-        pattern = re.compile(r"\b" + re.escape(keyword) + r"\b", re.IGNORECASE)
+        pattern = re.compile(r"(?<!\w)" + re.escape(keyword) + r"(?!\w)", re.IGNORECASE)
 
         mention_sentiments = []
         mention_count = 0
 
-        source = analyzed_reviews if analyzed_reviews else reviews
-        for review in source:
-            content = (
-                str(review.get("review_content") or "") + " " +
-                str(review.get("review_title") or "")
-            ).lower()
-            if pattern.search(content):
+        for cleaned_text, sent_val in prepared_reviews:
+            if pattern.search(cleaned_text):
                 mention_count += 1
-                if analyzed_reviews and "sentiment_score" in review:
-                    mention_sentiments.append(review["sentiment_score"])
-                else:
-                    sent = analyze_single(
-                        review.get("review_content") or "",
-                        review.get("review_title") or "",
-                    )
-                    mention_sentiments.append(sent["compound"])
+                mention_sentiments.append(sent_val)
 
         if mention_count < 2:
             # Skip topics with fewer than 2 mentions — insufficient evidence
@@ -291,23 +361,47 @@ def extract_ngrams(reviews, n=2, top_k=20, filter_sentiment=None):
     Returns:
         list of dicts: [{"ngram": str, "count": int}, ...]
     """
-    if not reviews:
+    if (
+        not reviews
+        or not isinstance(n, int)
+        or isinstance(n, bool)
+        or n < 1
+        or not isinstance(top_k, int)
+        or isinstance(top_k, bool)
+        or top_k <= 0
+    ):
         return []
 
-    # Active stop words for n-grams: preserve critical/praise indicators and negations
+    negation_tokens = ("not", "no", "never", "without", "zero")
+    multiword_critical_parts = {
+        part for phrase in _CRITICAL_INDICATORS if " " in phrase for part in phrase.split()
+    }
+
+    # Active stop words for n-grams: preserve critical/praise/feature indicators and negations
     # while eliminating brand names and generic conversational junk
     active_stops = (
-        {w for w in _STOP_WORDS if w not in _CRITICAL_INDICATORS and w not in _PRAISE_INDICATORS and w not in ("not", "no", "never")}
+        {
+            w
+            for w in _STOP_WORDS
+            if w not in _CRITICAL_INDICATORS
+            and w not in _PRAISE_INDICATORS
+            and w not in _FEATURE_WORDS
+            and w not in multiword_critical_parts
+            and w not in negation_tokens
+        }
         | _JUNK_WORDS
     )
 
     candidates = []
     unigram_fallback = []
-    negation_tokens = ("not", "no", "never")
 
     for review in reviews:
-        score_val = _safe_int(review.get("review_score", 0))
-        raw_content = str(review.get("review_content") or "")
+        if not isinstance(review, dict):
+            continue
+        raw_score = review.get("review_score")
+        score_missing = raw_score is None or (isinstance(raw_score, str) and not raw_score.strip())
+        score_val = None if score_missing else _parse_score(raw_score)
+        raw_content = _expand_contraction_negations(review.get("review_content") or "")
 
         # Split on sentence boundaries and contrasting conjunctions so n-grams do not
         # cross clause boundaries (prevents nonsense bigrams like "nice heating")
@@ -317,57 +411,82 @@ def extract_ngrams(reviews, n=2, top_k=20, filter_sentiment=None):
             cleaned = _clean_for_tfidf(clause)
             words = [
                 w for w in cleaned.split()
-                if (w not in active_stops and len(w) > 2) or w in negation_tokens
+                if (w not in active_stops and len(w) > 2) or w in ("not", "no", "never")
             ]
 
+            # Identify defect tokens that are explicitly negated (e.g. "no lag", "zero lag", "without heating")
+            negated_defect_indices = {
+                idx
+                for idx, tok in enumerate(words)
+                if idx > 0 and tok in _CRITICAL_INDICATORS and words[idx - 1] in negation_tokens
+            }
+            defect_negator_indices = {idx - 1 for idx in negated_defect_indices}
+
             for i in range(len(words) - n + 1):
+                ngram_indices = range(i, i + n)
                 ngram_words = words[i : i + n]
                 if any(w in _JUNK_WORDS for w in ngram_words):
                     continue
 
                 ngram = " ".join(ngram_words)
 
-                has_critical = any(w in _CRITICAL_INDICATORS for w in ngram_words) or any(w in negation_tokens for w in ngram_words)
-                has_praise = any(w in _PRAISE_INDICATORS for w in ngram_words)
+                has_unnegated_defect = (
+                    ngram in _CRITICAL_INDICATORS
+                    or any(
+                        words[j] in _CRITICAL_INDICATORS and j not in negated_defect_indices
+                        for j in ngram_indices
+                    )
+                )
+                has_negative_negation = any(
+                    words[j] in ("not", "no", "never") and j not in defect_negator_indices
+                    for j in ngram_indices
+                )
+                has_negated_defect = any(j in negated_defect_indices for j in ngram_indices)
+                has_critical = has_unnegated_defect or has_negative_negation
+                has_praise = any(w in _PRAISE_INDICATORS for w in ngram_words) or (
+                    has_negated_defect and any(j in defect_negator_indices for j in ngram_indices)
+                )
                 has_feature = any(w in _FEATURE_WORDS for w in ngram_words)
 
                 if filter_sentiment == "positive":
-                    # Exclude any phrase containing critical defect terms or negations
+                    # Exclude any phrase containing unnegated critical defect terms or negative negations
                     if has_critical:
                         continue
                     # Must be praise or product feature from positive/unspecified review
-                    if (has_praise or has_feature) and (score_val >= 4 or score_val == 0):
+                    if (has_praise or has_feature) and (score_missing or (score_val is not None and score_val >= 4)):
                         candidates.append(ngram)
 
                 elif filter_sentiment == "negative":
-                    # Exclude phrases containing pure unmitigated praise
-                    if has_praise and not has_critical:
+                    # Exclude phrases containing pure unmitigated praise or negated defects ("no lag", "zero lag")
+                    if (has_praise or has_negated_defect) and not has_critical:
                         continue
-                    # Sourced from low ratings OR any review with explicit critical defect terms / negations
-                    if has_critical or (score_val > 0 and score_val <= 3):
+                    # Sourced from low ratings (1-2 stars) OR any review with explicit critical defect terms / negations
+                    if has_critical or (score_val is not None and score_val <= 2):
                         candidates.append(ngram)
 
                 else:
                     candidates.append(ngram)
 
             # Collect unigram fallback candidates for small review sets
-            for w in words:
-                if w not in _JUNK_WORDS and len(w) > 2:
-                    if filter_sentiment == "negative" and (w in _CRITICAL_INDICATORS or (score_val > 0 and score_val <= 2)):
-                        if w not in _PRAISE_INDICATORS:
+            for idx, w in enumerate(words):
+                if w not in _JUNK_WORDS and len(w) > 2 and w not in negation_tokens:
+                    if idx in negated_defect_indices:
+                        continue
+                    if filter_sentiment == "negative" and (w in _CRITICAL_INDICATORS or (score_val is not None and score_val <= 2)):
+                        if w not in _PRAISE_INDICATORS and w not in multiword_critical_parts:
                             unigram_fallback.append(w)
-                    elif filter_sentiment == "positive" and w in _PRAISE_INDICATORS and (score_val >= 4 or score_val == 0):
+                    elif filter_sentiment == "positive" and w in _PRAISE_INDICATORS and (score_missing or (score_val is not None and score_val >= 4)):
                         unigram_fallback.append(w)
 
     counts = Counter(candidates).most_common(top_k)
 
-    # If bigrams yielded fewer than 3 items, supplement with high-signal unigrams
-    if len(counts) < 3 and unigram_fallback:
+    # If n-grams yielded fewer than 3 items, supplement with high-signal unigrams
+    if len(counts) < min(3, top_k) and unigram_fallback:
         existing_words = set(" ".join(k for k, _ in counts).split())
         for ug, cnt in Counter(unigram_fallback).most_common(top_k):
-            if ug not in existing_words:
-                counts.append((ug, cnt))
             if len(counts) >= top_k:
                 break
+            if ug not in existing_words:
+                counts.append((ug, cnt))
 
     return [{"ngram": ngram, "count": count} for ngram, count in counts]

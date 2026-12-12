@@ -13,13 +13,18 @@ Notes on accuracy:
   - Rating–text mismatch detection is a heuristic flag, not a classification.
 """
 
+import copy
+import html
+import math
 import re
 import statistics
+import threading
 
 from nltk.sentiment.vader import SentimentIntensityAnalyzer
 
-# Lazy-initialized singleton to avoid repeated setup cost
+# Lazy-initialized singleton to avoid repeated setup cost (guarded by lock for gthread safety)
 _analyzer = None
+_analyzer_lock = threading.Lock()
 
 
 # Domain-specific lexicon enhancements for e-commerce and electronics product reviews
@@ -69,26 +74,51 @@ _DOMAIN_LEXICON = {
 
 
 def _get_analyzer():
-    """Return a cached VADER SentimentIntensityAnalyzer instance with domain lexicon."""
+    """Return a cached, thread-safe VADER SentimentIntensityAnalyzer instance with domain lexicon."""
     global _analyzer
     if _analyzer is None:
-        import nltk
-        # Download VADER lexicon if not already present (silent, one-time)
-        try:
-            nltk.data.find("sentiment/vader_lexicon.zip")
-        except LookupError:
-            nltk.download("vader_lexicon", quiet=True)
-        _analyzer = SentimentIntensityAnalyzer()
-        _analyzer.lexicon.update(_DOMAIN_LEXICON)
+        with _analyzer_lock:
+            if _analyzer is None:
+                try:
+                    sia = SentimentIntensityAnalyzer()
+                except LookupError:
+                    import nltk
+                    # Download VADER lexicon lazily if not already present (silent, one-time)
+                    nltk.download("vader_lexicon", quiet=True)
+                    sia = SentimentIntensityAnalyzer()
+                sia.lexicon.update(_DOMAIN_LEXICON)
+                _analyzer = sia
     return _analyzer
 
 
+def _parse_score(val):
+    """Parse a star rating in [1.0, 5.0], rejecting booleans, NaN/Inf, and out-of-range floats."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        f = float(s)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(f) or f < 1.0 or f > 5.0:
+        return None
+    return int(f) if f.is_integer() else f
+
+
 def _clean_text(text):
-    """Normalize review text for sentiment analysis."""
+    """Normalize review text for sentiment analysis without destroying contractions."""
+    if text is None or isinstance(text, bool):
+        return ""
+    text = html.unescape(str(text))
     if not text:
         return ""
-    # Remove HTML entities like &rsquo; &amp; etc.
-    text = re.sub(r"&\w+;", " ", text)
+    # Normalize curly apostrophes/quotes to ASCII so contractions like "don’t" stay intact
+    text = re.sub(r"[\u2018\u2019\u02bc`]", "'", text)
+    text = re.sub(r"[\u201c\u201d]", '"', text)
+    # Remove any unparsed/malformed HTML entities
+    text = re.sub(r"&[a-zA-Z0-9#]+;", " ", text)
     # Remove emojis and special unicode characters (keep basic punctuation)
     text = re.sub(
         r"[^\w\s.,!?;:'\"-]", " ", text, flags=re.UNICODE
@@ -118,8 +148,14 @@ def analyze_single(review_text, review_title=""):
     """
     sia = _get_analyzer()
 
+    title_str = "" if (review_title is None or isinstance(review_title, bool)) else str(review_title).strip()
+    text_str = "" if (review_text is None or isinstance(review_text, bool)) else str(review_text).strip()
+
     # Combine title and text for full context (title carries strong signal)
-    combined = f"{review_title}. {review_text}" if review_title else review_text
+    if title_str and text_str:
+        combined = f"{title_str}. {text_str}"
+    else:
+        combined = title_str or text_str
     combined = _clean_text(combined)
 
     if not combined:
@@ -169,17 +205,14 @@ def detect_score_text_mismatch(review_score, sentiment_label):
     Returns:
         bool — True if there is a mismatch.
     """
-    try:
-        score = int(str(review_score).replace(",", "").strip())
-    except (ValueError, TypeError):
+    score = _parse_score(review_score)
+    if score is None:
         return False
 
-    if score < 1 or score > 5:
-        return False
-
-    if score >= 4 and sentiment_label == "NEGATIVE":
+    label = sentiment_label.strip().upper() if isinstance(sentiment_label, str) else ""
+    if score >= 4 and label == "NEGATIVE":
         return True
-    if score <= 2 and sentiment_label == "POSITIVE":
+    if score <= 2 and label == "POSITIVE":
         return True
     return False
 
@@ -196,8 +229,13 @@ def analyze_batch(reviews):
     Returns:
         list of enriched review dicts with added sentiment fields.
     """
+    if not reviews:
+        return []
+
     results = []
     for review in reviews:
+        if not isinstance(review, dict):
+            continue
         content = review.get("review_content") or ""
         title = review.get("review_title") or ""
         score = review.get("review_score", "")
@@ -205,26 +243,61 @@ def analyze_batch(reviews):
         sentiment = analyze_single(content, title)
         mismatch = detect_score_text_mismatch(score, sentiment["label"])
 
-        enriched = {
-            **review,
+        enriched = copy.deepcopy(review)
+        enriched.update({
             "sentiment_label": sentiment["label"],
             "sentiment_score": sentiment["compound"],
             "sentiment_positive": sentiment["positive"],
             "sentiment_neutral": sentiment["neutral"],
             "sentiment_negative": sentiment["negative"],
             "score_text_mismatch": mismatch,
-        }
+        })
         results.append(enriched)
 
     return results
+
+
+def _round_percentages_to_100(counts_map):
+    """Round bucket counts to 1-decimal percentages summing to 100.0 via Largest Remainder."""
+    total = sum(counts_map.values())
+    if total <= 0:
+        return {k: 0.0 for k in counts_map}
+
+    tenths = {}
+    remainders = []
+    for idx, (key, count) in enumerate(counts_map.items()):
+        exact = (count / total) * 1000.0
+        floored = math.floor(exact)
+        tenths[key] = floored
+        remainders.append((exact - floored, count, -idx, key))
+
+    missing = 1000 - sum(tenths.values())
+    remainders.sort(reverse=True)
+    for i in range(max(0, missing)):
+        tenths[remainders[i][3]] += 1
+
+    return {k: round(v / 10.0, 1) for k, v in tenths.items()}
+
+
+def _safe_compound(val):
+    """Extract a finite float compound score in [-1.0, 1.0], defaulting to 0.0."""
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        f = float(val)
+    except (ValueError, TypeError):
+        return 0.0
+    if not math.isfinite(f):
+        return 0.0
+    return max(-1.0, min(1.0, f))
 
 
 def aggregate_sentiment(analyzed_reviews):
     """
     Compute aggregate sentiment statistics across all analyzed reviews.
 
-    Sentiment percentages are guaranteed to sum to exactly 100.0 by
-    assigning the rounding residual to the largest bucket.
+    Sentiment percentages are guaranteed to sum to exactly 100.0 via the
+    Largest Remainder Method.
 
     Args:
         analyzed_reviews: list of dicts from analyze_batch().
@@ -232,18 +305,28 @@ def aggregate_sentiment(analyzed_reviews):
     Returns:
         dict with overall sentiment summary.
     """
-    if not analyzed_reviews:
+    valid_reviews = [r for r in (analyzed_reviews or []) if isinstance(r, dict)]
+    if not valid_reviews:
         return {
             "total_reviews_analyzed": 0,
             "avg_sentiment_score": 0.0,
+            "median_sentiment_score": 0.0,
+            "sentiment_std_dev": 0.0,
             "sentiment_distribution": {"POSITIVE": 0, "NEGATIVE": 0, "NEUTRAL": 0},
+            "positive_pct": 0.0,
+            "negative_pct": 0.0,
+            "neutral_pct": 0.0,
             "mismatch_count": 0,
             "mismatch_percentage": 0.0,
         }
 
-    compounds = [r.get("sentiment_score", 0.0) for r in analyzed_reviews]
-    labels = [r.get("sentiment_label", "NEUTRAL") for r in analyzed_reviews]
-    mismatches = [r for r in analyzed_reviews if r.get("score_text_mismatch")]
+    compounds = [_safe_compound(r.get("sentiment_score", 0.0)) for r in valid_reviews]
+    labels = []
+    for r in valid_reviews:
+        raw_lbl = r.get("sentiment_label")
+        norm_lbl = raw_lbl.strip().upper() if isinstance(raw_lbl, str) else "NEUTRAL"
+        labels.append(norm_lbl if norm_lbl in ("POSITIVE", "NEGATIVE", "NEUTRAL") else "NEUTRAL")
+    mismatches = [r for r in valid_reviews if r.get("score_text_mismatch") is True]
 
     distribution = {
         "POSITIVE": labels.count("POSITIVE"),
@@ -251,29 +334,8 @@ def aggregate_sentiment(analyzed_reviews):
         "NEUTRAL": labels.count("NEUTRAL"),
     }
 
-    total = len(analyzed_reviews)
-
-    # --- BUG FIX A1: Guarantee percentages sum to exactly 100.0 ---
-    # Round each percentage independently, then assign the floating-point
-    # residual to the bucket with the largest raw count to avoid 99.9 / 100.1.
-    raw_pos = distribution["POSITIVE"] / total * 100
-    raw_neg = distribution["NEGATIVE"] / total * 100
-    raw_neu = distribution["NEUTRAL"] / total * 100
-
-    pos_pct = round(raw_pos, 1)
-    neg_pct = round(raw_neg, 1)
-    neu_pct = round(raw_neu, 1)
-
-    rounding_error = round(100.0 - pos_pct - neg_pct - neu_pct, 1)
-    if rounding_error != 0.0:
-        # Apply residual to the bucket with the highest raw count
-        max_key = max(distribution, key=distribution.get)
-        if max_key == "POSITIVE":
-            pos_pct = round(pos_pct + rounding_error, 1)
-        elif max_key == "NEGATIVE":
-            neg_pct = round(neg_pct + rounding_error, 1)
-        else:
-            neu_pct = round(neu_pct + rounding_error, 1)
+    total = len(valid_reviews)
+    pcts = _round_percentages_to_100(distribution)
 
     return {
         "total_reviews_analyzed": total,
@@ -281,9 +343,9 @@ def aggregate_sentiment(analyzed_reviews):
         "median_sentiment_score": round(statistics.median(compounds), 4),
         "sentiment_std_dev": round(statistics.stdev(compounds), 4) if total > 1 else 0.0,
         "sentiment_distribution": distribution,
-        "positive_pct": pos_pct,
-        "negative_pct": neg_pct,
-        "neutral_pct": neu_pct,
+        "positive_pct": pcts["POSITIVE"],
+        "negative_pct": pcts["NEGATIVE"],
+        "neutral_pct": pcts["NEUTRAL"],
         "mismatch_count": len(mismatches),
         "mismatch_percentage": round(len(mismatches) / total * 100, 1),
     }
